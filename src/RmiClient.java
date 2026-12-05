@@ -71,6 +71,20 @@ public class RmiClient {
             this.delegate = delegate;
         }
 
+        // AI-GENERATED-START: join/leave (Praktikum 3) - 2026-12-05 CET
+        @Override
+        public int join(String clientId, String name) throws GameRuleException {
+            try { return delegate.join(clientId, name); }
+            catch (RemoteException e) { throw new RuntimeException("RMI-Fehler: " + e.getMessage(), e); }
+        }
+
+        @Override
+        public void leave(int playerId) throws GameRuleException {
+            try { delegate.leave(playerId); }
+            catch (RemoteException e) { throw new RuntimeException("RMI-Fehler: " + e.getMessage(), e); }
+        }
+        // AI-GENERATED-END
+
         @Override
         public PlayerDto buy(int playerId, int slot) throws GameRuleException {
             try { return delegate.buy(playerId, slot); }

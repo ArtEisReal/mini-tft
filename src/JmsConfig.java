@@ -5,11 +5,11 @@
  *
  *   minitft.brokerUrl   JMS-Broker-URL.  Standard: tcp://10.8.3.3:61616
  *                        Env-Alternative: MINITFT_BROKER_URL
- *   minitft.clientId    Client-ID (zur Identifizierung). Standard: auto
  *
- * Queue-Namen (fest, nicht konfigurierbar):
- *   mini-tft/commands   Client -> Server (Befehle)
- *   mini-tft/callbacks  Server -> Client (Rueckmeldungen)
+ * Queue-Namen (Praktikum 3 - jeder Server hat eigene Queues):
+ *   mini-tft/c2s/<serverId>   Client -> lokaler Server (C-S-Contract)
+ *   mini-tft/reply/<clientId>/<sessionId>  Server -> Client (Callbacks)
+ *   mini-tft/s2s/<serverId>   Server -> Server (S-S-Contract, mit Delay)
  *
  * ActiveMQ Web-Console: http://localhost:8161/admin/
  *   Standard-Login: admin / admin
@@ -24,24 +24,23 @@ public final class JmsConfig {
     public static final String DEFAULT_BROKER_URL = "tcp://" + DEFAULT_SERVER_HOST + ":61616";
     // AI-GENERATED-END
 
-    /** Queue fuer Client -> Server Befehle. */
-    public static final String COMMAND_QUEUE = "mini-tft/commands";
-
-    /** Queue fuer Server -> Client Callbacks. */
-    public static final String CALLBACK_QUEUE = "mini-tft/callbacks";
-
     /** Reply-Queue-Prefix fuer einzelne Clients (jeder Client bekommt eine eigene Reply-Queue). */
     public static final String REPLY_QUEUE_PREFIX = "mini-tft/reply/";
 
-    // AI-GENERATED-START: Parameter fuer Verzoegerungskompensation und Demo - 2026-11-15 CET
+    // AI-GENERATED-START: S-S-Queues und Delay-Parameter (Praktikum 3) - 2026-12-05 CET
     /**
-     * Maximale Luecke in der Client-Vektoruhr, die noch als "verspaetete
-     * Nachricht" akzeptiert wird. Groessere Spruenge gelten als Manipulation.
+     * Maximale Netz-Verzoegerung fuer Server-Server-Nachrichten (WAN-Simulation
+     * ueber AMQ_SCHEDULED_DELAY). 0..2000 ms zufaellig pro Nachricht - dadurch
+     * kann eine spaetere Seq vor einer frueheren ankommen (falsche Reihenfolge),
+     * was der ReplicationManager ueber Hold-back-Queue + Vektoruhr behandelt.
      */
-    public static final int MAX_GAP = 10;
+    public static final long SS_DELAY_MAX_MS = 2000L;
 
-    /** Verzoegerung fuer die Demo "Kaufen (3 s verzoegert)" in Millisekunden. */
-    public static final long DEMO_DELAY_MS = 3000L;
+    /**
+     * Wie lange eine Luecke in der Seq-Folge hinausgehalten werden darf, bevor
+     * der eigene Server den vollstaendigen Spielstand anfordert (requestState).
+     */
+    public static final long SS_GAP_TIMEOUT_MS = 4000L;
     // AI-GENERATED-END
 
     private JmsConfig() {}
@@ -56,10 +55,27 @@ public final class JmsConfig {
     }
 
     /**
-     * Bildet den Namen der Reply-Queue fuer einen Client.
-     * Jeder Client erhaelt eine eigene Queue, damit der Server gezielt Callbacks senden kann.
+     * Queue fuer Client -> lokaler Server (C-S-Contract), z.B. "server-0".
      */
-    public static String replyQueue(String clientId) {
-        return REPLY_QUEUE_PREFIX + clientId;
+    public static String c2sQueue(String serverId) {
+        return "mini-tft/c2s/" + serverId;
+    }
+
+    /**
+     * Queue fuer Server -> Server (S-S-Contract), z.B. "server-1".
+     * Jeder Server liest auf SEINER Queue, die der Peer dorthin sendet.
+     */
+    public static String s2sQueue(String serverId) {
+        return "mini-tft/s2s/" + serverId;
+    }
+
+    /**
+     * Bildet den Namen der Reply-Queue fuer einen Client
+     * (session-eigene Queue, damit alte Callbacks nicht neu zugestellt werden).
+     */
+    public static String replyQueue(String clientId, String sessionId) {
+        return (sessionId == null || sessionId.isBlank())
+                ? REPLY_QUEUE_PREFIX + clientId
+                : REPLY_QUEUE_PREFIX + clientId + "/" + sessionId;
     }
 }

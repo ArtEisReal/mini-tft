@@ -88,6 +88,8 @@ public final class JsonMapper {
                 .add("star", u.star())
                 .add("row", u.row())
                 .add("col", u.col())
+                .add("baseHp", u.baseHp())
+                .add("baseAttack", u.baseAttack())
                 .build();
     }
 
@@ -230,7 +232,10 @@ public final class JsonMapper {
         return new UnitDto(
                 o.getInt("id"), o.getString("name"), o.getInt("cost"), o.getInt("hp"),
                 o.getInt("attack"), o.getInt("range"), o.getInt("star"),
-                o.getInt("row"), o.getInt("col"));
+                o.getInt("row"), o.getInt("col"),
+                // Fuer alte Nachrichten ohne Basiswerte: effektive Werte als Basis annehmen.
+                o.containsKey("baseHp") ? o.getInt("baseHp") : o.getInt("hp"),
+                o.containsKey("baseAttack") ? o.getInt("baseAttack") : o.getInt("attack"));
     }
 
     public static CombatResultDto toCombatResult(String json) {
@@ -244,6 +249,122 @@ public final class JsonMapper {
         List<UnitDto> units = new ArrayList<>();
         arr.forEach(v -> units.add(toUnit((JsonObject) v)));
         return units;
+    }
+
+    // ---------- S-S-Contract: Consit, ReplicaState, CallbackEvents, SsMessage ----------
+
+    /** Serialisiert eine Liste von Kampf-Frames als JSON-String (fuer Callback-Payloads). */
+    public static String combatFrames(List<CombatFrameDto> frames) {
+        JsonArrayBuilder arr = Json.createArrayBuilder();
+        frames.forEach(f -> arr.add(toJson(f)));
+        return arr.build().toString();
+    }
+
+    public static JsonObject toJson(ReplicaStateDto s) {
+        JsonObjectBuilder b = Json.createObjectBuilder()
+                .add("round", s.round())
+                .add("turn", s.turn())
+                .add("gameOver", s.gameOver())
+                .add("winnerName", s.winnerName() == null ? JsonValue.NULL : Json.createValue(s.winnerName()))
+                .add("p0Joined", s.p0Joined())
+                .add("p1Joined", s.p1Joined())
+                .add("rngState", s.rngState())
+                .add("nextUnitId", s.nextUnitId());
+        b.add("p0", s.p0() == null ? JsonValue.NULL : toJson(s.p0()));
+        b.add("p1", s.p1() == null ? JsonValue.NULL : toJson(s.p1()));
+        return b.build();
+    }
+
+    public static ReplicaStateDto toReplicaState(JsonObject o) {
+        return new ReplicaStateDto(
+                o.getInt("round"),
+                o.getInt("turn"),
+                o.getBoolean("gameOver"),
+                o.isNull("winnerName") ? null : o.getString("winnerName"),
+                o.getBoolean("p0Joined"),
+                o.getBoolean("p1Joined"),
+                o.isNull("p0") ? null : toPlayer(o.getJsonObject("p0")),
+                o.isNull("p1") ? null : toPlayer(o.getJsonObject("p1")),
+                o.getJsonNumber("rngState").longValue(),
+                o.getInt("nextUnitId"));
+    }
+
+    public static JsonObject toJson(CallbackEventDto e) {
+        JsonArrayBuilder args = Json.createArrayBuilder();
+        for (int a : e.args()) args.add(a);
+        return Json.createObjectBuilder()
+                .add("action", e.action())
+                .add("playerId", e.playerId())
+                .add("args", args)
+                .add("payload", e.payload() == null ? JsonValue.NULL : Json.createValue(e.payload()))
+                .build();
+    }
+
+    public static CallbackEventDto toCallbackEvent(JsonObject o) {
+        List<Integer> args = new ArrayList<>();
+        if (!o.isNull("args")) o.getJsonArray("args").forEach(v -> args.add(((javax.json.JsonNumber) v).intValue()));
+        return new CallbackEventDto(
+                o.getString("action"),
+                o.getInt("playerId"),
+                args.stream().mapToInt(Integer::intValue).toArray(),
+                o.isNull("payload") ? null : o.getString("payload"));
+    }
+
+    public static JsonObject toJson(ConsitDTO c) {
+        JsonArrayBuilder events = Json.createArrayBuilder();
+        c.events().forEach(e -> events.add(toJson(e)));
+        return Json.createObjectBuilder()
+                .add("originServerId", c.originServerId())
+                .add("originIndex", c.originIndex())
+                .add("vc", Json.createArrayBuilder()
+                        .add(c.vc().get(VectorClock.SERVER_0_INDEX))
+                        .add(c.vc().get(VectorClock.SERVER_1_INDEX)))
+                .add("seq", c.seq())
+                .add("op", c.op())
+                .add("state", toJson(c.state()))
+                .add("events", events)
+                .build();
+    }
+
+    public static ConsitDTO toConsit(JsonObject o) {
+        JsonArray vcArr = o.getJsonArray("vc");
+        VectorClock vc = new VectorClock(new int[]{
+                vcArr.getInt(0), vcArr.getInt(1)});
+        List<CallbackEventDto> events = new ArrayList<>();
+        if (!o.isNull("events")) {
+            o.getJsonArray("events").forEach(v -> events.add(toCallbackEvent((JsonObject) v)));
+        }
+        return new ConsitDTO(
+                o.getString("originServerId"),
+                o.getInt("originIndex"),
+                vc,
+                o.getInt("seq"),
+                o.getString("op"),
+                toReplicaState(o.getJsonObject("state")),
+                events);
+    }
+
+    public static JsonObject toJson(SsMessage m) {
+        JsonObjectBuilder b = Json.createObjectBuilder()
+                .add("kind", m.kind())
+                .add("fromServerId", m.fromServerId());
+        b.add("consit", m.consit() == null ? JsonValue.NULL : toJson(m.consit()));
+        return b.build();
+    }
+
+    public static SsMessage toSsMessage(JsonObject o) {
+        return new SsMessage(
+                o.getString("kind"),
+                o.getString("fromServerId"),
+                o.isNull("consit") ? null : toConsit(o.getJsonObject("consit")));
+    }
+
+    public static String toJsonString(SsMessage m) {
+        return write(toJson(m), false);
+    }
+
+    public static SsMessage toSsMessage(String json) {
+        return toSsMessage(read(json));
     }
 
     // ---------- Befehls-Protokoll (JsonParser, Streaming) ----------

@@ -1,11 +1,16 @@
-// AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
 import java.util.ArrayList;
 import java.util.List;
 
-/** Domänenklasse: ein Spieler mit Leben, Gold, Level, Feld, Bench und Shop. */
+/** Domaenenklasse: ein Spieler mit Leben, Gold, Level, Feld, Bench und Shop. */
 public class Player {
     public final int id;
-    public final String name;
+    /**
+     * Anzeigename. Nicht final, weil der Spieler erst beim join() seinen Namen
+     * bekommt (der Platz existiert vorher als "offener" Sitzplatz).
+     */
+    public String name;
+    /** Ist dieser Sitzplatz gerade belegt? Nein = noch niemand beigetreten/abgemeldet. */
+    public boolean joined;
     public int hp = 30;
     public int gold = 5;
     /** Wie viele Einheiten gleichzeitig auf dem Feld stehen duerfen. */
@@ -19,7 +24,8 @@ public class Player {
 
     public Player(int id, String name) {
         this.id = id;
-        this.name = name;
+        // Leere Sitze haben noch keinen Namen - Platzhalter fuer DTO/JSON.
+        this.name = (name == null || name.isBlank()) ? ("Spieler " + id) : name;
     }
 
     /** Der Gegner sieht deinen Shop nicht (hideShop = true). */
@@ -29,5 +35,40 @@ public class Player {
                 bench.stream().map(Unit::toDto).toList(),
                 hideShop ? List.of() : shop.stream().map(Unit::toDto).toList());
     }
+
+    /**
+     * Setzt alle Spielwerte auf den Neustart zurueck (Name bleibt erhalten).
+     * Wird beim Beitreten des Spielers und beim Start eines neuen Spiels gebraucht.
+     */
+    public void resetStats(String newName) {
+        if (newName != null && !newName.isBlank()) {
+            this.name = newName;
+        }
+        this.hp = 30;
+        this.gold = 5;
+        this.level = GameEngine.START_LEVEL;
+        this.ready = false;
+        this.board.clear();
+        this.bench.clear();
+        this.shop.clear();
+    }
+
+    /**
+     * Uebertraegt einen uebertragenen Spielerzustand (Replikation) auf dieses Objekt.
+     * Vollstaendiger Austausch inklusive Shop, damit beide Replikas identisch sind.
+     */
+    public void applyDto(PlayerDto dto, boolean joined) {
+        this.name = dto.name();
+        this.hp = dto.hp();
+        this.gold = dto.gold();
+        this.level = dto.level();
+        this.ready = dto.ready();
+        this.joined = joined;
+        this.board.clear();
+        dto.board().forEach(u -> this.board.add(Unit.fromDto(u)));
+        this.bench.clear();
+        dto.bench().forEach(u -> this.bench.add(Unit.fromDto(u)));
+        this.shop.clear();
+        dto.shop().forEach(u -> this.shop.add(Unit.fromDto(u)));
+    }
 }
-// AI-GENERATED-END

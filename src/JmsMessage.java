@@ -9,7 +9,15 @@
  *   CALLBACK  - Server sendet eine Rueckmeldung an den Client
  *
  * Die Nachricht wird als JSON-Text (JMS TextMessage) uebertragen.
- * Jede Nachricht enthält eine Vektoruhr zur Nachverfolgung kausaler Abhaengigkeiten.
+ *
+ * Praktikum 3: Die C-S-Vektoruhr entfaellt (der Client spricht nur noch mit
+ * seinem lokalen Server - keine Netzverzoegerung auf diesem Weg). Vektoruhren
+ * gibt es jetzt nur noch im {@link ConsitDTO} des Server-Server-Contracts.
+ *
+ * Sonderfaelle:
+ *   getState - Request/Reply (JMSReplyTo + Correlation-ID), Payload = Reply-Queue
+ *   join     - Request/Reply, Payload = Spielername
+ *   leave    - asynchroner Befehl
  */
 public class JmsMessage {
 
@@ -26,7 +34,7 @@ public class JmsMessage {
     private final String clientId;
 
     /**
-     * Bei COMMAND: der Befehlsname (z.B. "buy", "sell", "ready").
+     * Bei COMMAND: der Befehlsname (z.B. "buy", "sell", "ready", "join").
      * Bei CALLBACK: der Callback-Typ (z.B. "onRoundStarted", "onCombatFinished").
      */
     private final String action;
@@ -40,74 +48,45 @@ public class JmsMessage {
     /**
      * Bei CALLBACK: der JSON-String fuer komplexe DTOs (GameStateDto, CombatResultDto, etc.).
      * Null bei einfachen Callbacks ohne Payload.
-     * Bei getState-Request: der Name der temporären Reply-Queue.
+     * Bei join-Request: der Spielername.
      */
     private final String payload;
 
     /**
-     * Vektoruhr zur Nachverfolgung kausaler Abhaengigkeiten.
-     * Struktur: [Server_Tick, P1_Tick, P2_Tick]
-     * Kann null sein, wenn keine Vektoruhr gesetzt wurde.
-     */
-    private final VectorClock vectorClock;
-
-    /**
-     * Konstruktor fuer einen Befehl (Client -> Server) ohne Vektoruhr.
+     * Konstruktor fuer einen Befehl ohne Payload.
      */
     public JmsMessage(String clientId, int playerId, String action, int... args) {
-        this(Type.COMMAND, clientId, playerId, action, args, null, null);
+        this(Type.COMMAND, clientId, playerId, action, args, null);
     }
 
     /**
-     * Konstruktor fuer einen Befehl mit Vektoruhr.
-     */
-    public JmsMessage(String clientId, int playerId, String action, VectorClock vectorClock, int... args) {
-        this(Type.COMMAND, clientId, playerId, action, args, null, vectorClock);
-    }
-
-    /**
-     * Konstruktor fuer einen Callback (Server -> Client) ohne Vektoruhr.
+     * Konstruktor fuer einen Callback (Server -> Client) ohne Argumente.
      */
     public JmsMessage(String clientId, String action, String payload) {
-        this(Type.CALLBACK, clientId, -1, action, new int[0], payload, null);
-    }
-
-    /**
-     * Konstruktor fuer einen Callback mit Vektoruhr.
-     */
-    public JmsMessage(String clientId, String action, String payload, VectorClock vectorClock) {
-        this(Type.CALLBACK, clientId, -1, action, new int[0], payload, vectorClock);
+        this(Type.CALLBACK, clientId, -1, action, new int[0], payload);
     }
 
     /**
      * Konstruktor fuer einen Callback mit Spieler-ID und Argumenten.
      */
     public static JmsMessage callback(String clientId, int playerId, String action, int[] args, String payload) {
-        return new JmsMessage(Type.CALLBACK, clientId, playerId, action, args, payload, null);
+        return new JmsMessage(Type.CALLBACK, clientId, playerId, action, args, payload);
     }
 
     /**
-     * Konstruktor fuer einen Callback mit Vektoruhr.
+     * Konstruktor fuer einen Befehl mit Payload (z.B. join mit Spielername).
      */
-    public static JmsMessage callback(String clientId, int playerId, String action, int[] args, String payload, VectorClock vectorClock) {
-        return new JmsMessage(Type.CALLBACK, clientId, playerId, action, args, payload, vectorClock);
+    public static JmsMessage commandWithPayload(String clientId, int playerId, String action, String payload) {
+        return new JmsMessage(Type.COMMAND, clientId, playerId, action, new int[0], payload);
     }
 
-    /**
-     * Konstruktor fuer einen Befehl mit Reply-Queue (Request/Reply-Muster, z.B. getState).
-     */
-    public static JmsMessage commandWithReply(String clientId, int playerId, String action, int[] args, String replyQueue) {
-        return new JmsMessage(Type.COMMAND, clientId, playerId, action, args, replyQueue, null);
-    }
-
-    private JmsMessage(Type type, String clientId, int playerId, String action, int[] args, String payload, VectorClock vectorClock) {
+    private JmsMessage(Type type, String clientId, int playerId, String action, int[] args, String payload) {
         this.type = type;
         this.clientId = clientId;
         this.playerId = playerId;
         this.action = action;
         this.args = args != null ? args.clone() : new int[0];
         this.payload = payload;
-        this.vectorClock = vectorClock;
     }
 
     public Type type() { return type; }
@@ -116,7 +95,6 @@ public class JmsMessage {
     public int playerId() { return playerId; }
     public int[] args() { return args.clone(); }
     public String payload() { return payload; }
-    public VectorClock vectorClock() { return vectorClock; }
 
     /** Liefert Argument an Position i. */
     public int arg(int i) {
@@ -132,16 +110,15 @@ public class JmsMessage {
 
     @Override
     public String toString() {
-        String vc = (vectorClock != null) ? ", vectorClock=" + vectorClock : "";
         return "JmsMessage{type=" + type + ", client='" + clientId + '\''
-                + ", action='" + action + "', playerId=" + playerId + vc + '}';
+                + ", action='" + action + "', playerId=" + playerId + '}';
     }
 
-    // ---------- JSON-Serialisierung (für JMS TextMessage) ----------
+    // ---------- JSON-Serialisierung (fuer JMS TextMessage) ----------
 
     /**
      * Serialisiert diese Nachricht als JSON-String.
-     * Wird als TextMessage-Payload über JMS übertragen.
+     * Wird als TextMessage-Payload ueber JMS uebertragen.
      */
     public String toJson() {
         javax.json.JsonObjectBuilder builder = javax.json.Json.createObjectBuilder();
@@ -160,11 +137,6 @@ public class JmsMessage {
         // payload (kann null sein)
         if (payload != null) {
             builder.add("payload", payload);
-        }
-
-        // vectorClock (kann null sein)
-        if (vectorClock != null) {
-            builder.add("vectorClock", vectorClock.toJson());
         }
         return builder.build().toString();
     }
@@ -190,16 +162,7 @@ public class JmsMessage {
 
         String payload = obj.containsKey("payload") ? obj.getString("payload", null) : null;
 
-        // vectorClock (optional)
-        VectorClock vc = null;
-        if (obj.containsKey("vectorClock")) {
-            String vcJson = obj.getString("vectorClock", null);
-            if (vcJson != null) {
-                vc = VectorClock.fromJson(vcJson);
-            }
-        }
-
         JmsMessage.Type t = "COMMAND".equals(type) ? JmsMessage.Type.COMMAND : JmsMessage.Type.CALLBACK;
-        return new JmsMessage(t, clientId, playerId, action, argsArr, payload, vc);
+        return new JmsMessage(t, clientId, playerId, action, argsArr, payload);
     }
 }

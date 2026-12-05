@@ -1,12 +1,50 @@
 /**
- * Client -> Server Schnittstelle (der spätere RPC/RMI-Contract, Richtung 1).
- * Alle Parameter/Rückgabewerte sind primitive Typen oder DTOs.
+ * Client -> Server Schnittstelle (der Client-Server-Contract, Richtung 1).
+ * Alle Parameter/Rueckgabewerte sind primitive Typen oder DTOs.
  * Indizes sind immer 1-basiert (wie in der Konsole/UART gewohnt).
- * 
+ *
  * Dieses Interface ist technologieunabhaengig (kein RMI, kein RemoteException).
- * Es wird sowohl von der lokalen Variante, dem RMI-Stub als auch vom JMS-Client verwendet.
+ * Es wird von der lokalen Variante, dem RMI-Stub, dem JMS-Stub (Praktikum 3:
+ * JmsGameServiceStub, der mit dem LOKALEN Server des Clients spricht) sowie
+ * vom Konsolen-/GUI-Client verwendet.
+ *
+ * Der Contract ist bidirektional:
+ *   Richtung 1 (hier):  Client -> Server, Befehle inkl. join/leave
+ *   Richtung 2:          Server -> Client ueber {@link GameListener} (Callbacks)
+ *
+ * Die Kommunikationsschicht implementiert dieses Interface als Stub
+ * ({@link JmsGameServiceStub}, {@code RmiClient.RmiServiceAdapter}) und als
+ * Skeleton ({@link JmsGameSkeleton}) und ist damit von der Anwendungsklasse
+ * {@link GameEngine} getrennt.
  */
 public interface GameService {
+
+    /**
+     * Spieler tritt dem Spiel bei (Anmelden).
+     *
+     * Der Server vergibt den ersten freien Sitzplatz (0 oder 1) und meldet den
+     * uebergebenen Client dafuer an. Ist derselbe Client bereits beigetreten,
+     * bekommt er seinen Platz zurueck (Reconnect). Sind nach dem Beitritt beide
+     * Plaetze belegt, startet der Server (bzw. der dafuer zustaendige Server) Runde 1.
+     *
+     * Ueber JMS ist dies ein Request/Reply (wie getState), weil der Client seine
+     * zugewiesene Spieler-ID zurueckbraucht.
+     *
+     * @param clientId eindeutige Client-ID (fuer Reconnect-Wiedererkennung)
+     * @param name     angezeigter Spielername
+     * @return die zugewiesene Spieler-ID (0 oder 1)
+     */
+    int join(String clientId, String name) throws GameRuleException;
+
+    /**
+     * Spieler verlaesst das Spiel (Abmelden, z.B. beim Schliessen des Fensters).
+     *
+     * Der Platz wird freigegeben. Laeuft noch ein Spiel, endet es mit dem
+     * verbleibenden Spieler als Gewinner; der andere Spieler kann erneut
+     * beitreten (neues Spiel).
+     */
+    void leave(int playerId) throws GameRuleException;
+
     // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
     /** Kauft aus dem Shop auf die Bench. */
     // AI-GENERATED-END

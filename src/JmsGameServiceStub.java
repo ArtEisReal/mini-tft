@@ -6,12 +6,13 @@
  * JMS-Nachrichten. Die GUI kennt damit weder Broker noch Queue-Namen.
  *
  * Von-Neumann-Stil:
- *   GUI -- GameService --> Stub -- JmsClient --> Broker
- *   Broker --> JmsServer --> Skeleton -- GameService --> GameEngine
+ *   GUI -- GameService --> Stub -- JmsClient --> Broker (c2s/<serverId>)
+ *   Broker --> LocalServer --> JmsGameSkeleton -- GameService --> GameEngine
  *
  * Die GameService-Methoden sind asynchron: sie senden den Befehl und liefern
  * {@code null}; das Ergebnis kommt als Callback ueber den {@link GameListener}.
- * {@link #getState(int)} ist synchron (Request/Reply mit Correlation-ID).
+ * {@link #getState(int)} und {@link #join(String, String)} sind synchron
+ * (Request/Reply mit Correlation-ID).
  */
 public final class JmsGameServiceStub implements GameService {
 
@@ -25,22 +26,27 @@ public final class JmsGameServiceStub implements GameService {
         return client;
     }
 
-    /**
-     * Demo-Funktion: kauft eine Einheit mit Broker-Verzoegerung.
-     * Die Vektoruhr wird beim Senden eingefroren.
-     */
-    public void buyDelayed(int playerId, int slot, long delayMs) throws GameRuleException {
+    // AI-GENERATED-START: join/leave (Praktikum 3) - 2026-12-05 CET
+    @Override
+    public int join(String clientId, String name) throws GameRuleException {
         try {
-            client.buyDelayed(playerId, slot, delayMs);
+            return client.join(clientId, name);
+        } catch (GameRuleException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new GameRuleException("Join fehlgeschlagen: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public void leave(int playerId) throws GameRuleException {
+        try {
+            client.leave(playerId);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
     }
-
-    /** Demo-Funktion mit Standard-Verzoegerung aus {@link JmsConfig#DEMO_DELAY_MS}. */
-    public void buyDelayed(int playerId, int slot) throws GameRuleException {
-        buyDelayed(playerId, slot, JmsConfig.DEMO_DELAY_MS);
-    }
+    // AI-GENERATED-END
 
     @Override
     public PlayerDto buy(int playerId, int slot) throws GameRuleException {

@@ -7,13 +7,19 @@ import java.util.Random;
 /**
  * Spiellogik. Implementiert GameService (Design Pattern: Facade).
  * Läuft auf dem Server; der Client sieht nur GameService + DTOs.
- * 
+ *
  * Technologieunabhaengig: keine RMI-Abhaengigkeit mehr.
  * Fuer RMI-Betrieb wird RmiGameService als Adapter verwendet.
- * Fuer JMS-Betrieb wird GameEngine direkt von JmsServer genutzt.
- * 
+ * Fuer den JMS-Betrieb (Praktikum 3) steckt hinter JmsGameSkeleton jeweils
+ * EINE GameEngine pro lokalem Server (siehe LocalServer).
+ *
  * Einheiten: Kauf -> Bench -> per toField aufs Feld (begrenzt durch das Level).
  * 3 gleiche Einheiten (Bench + Feld zusammen) verschmelzen zur naechsten Sternstufe.
+ *
+ * Sitze/Beitritt (Praktikum 3): Die beiden Sitzplaetze koennen leer sein
+ * (joined = false). ueber join() meldet sich ein Client an und bekommt einen
+ * Platz; ueber leave() wird er wieder freigegeben. Der Primärserver (der dessen
+ * Spieler am Zug ist) entscheidet mit canStart(), wann Runde 1 beginnt.
  */
 public class GameEngine implements GameService {
     // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
@@ -30,6 +36,12 @@ public class GameEngine implements GameService {
     static final int INCOME = 5;
 
     private final Player[] players;
+    /**
+     * Client-ID der Spieler auf den Sitzen 0/1 (null = Sitzplatz frei).
+     * Wird beim join() gespeichert, damit ein Reconnect desselben Clients
+     * denselben Platz zurueckbekommt.
+     */
+    private final String[] clientIds = new String[2];
     private final List<GameListener> listeners = new ArrayList<>();
     private final UnitFactory factory;
     private int round = 0;
@@ -37,22 +49,51 @@ public class GameEngine implements GameService {
     private String winnerName = null;
     /** Welcher Spieler ist aktuell am Zug (0 oder 1). */
     private int turn = 0;
-    // AI-GENERATED-END
-
-    // AI-GENERATED-START: Replay-/Kampfstatus fuer Verzoegerungskompensation - 2026-11-15 CET
     /**
-     * Waehrend eines Replays (Verzoegerungskompensation) duerfen keine
-     * Callbacks an die Clients gesendet werden. Der Server schickt am Ende
-     * genau einen onStateRefresh-Callback.
+     * Bevorzugter Sitzplatz fuer join() (-1 = erster freier Platz).
+     * Der lokale Server setzt den Index seiner Server-ID ein, damit sich die
+     * beiden Clients nie um denselben Platz "raufen" (sonst waeren zwei
+     * gleichzeitige Joins nicht auflösbar - beide Replikas muessten sonst
+     * unterschiedliche Sitzzuweisungen zusammenfuehren).
      */
-    private volatile boolean replaying = false;
-
-    /** Laeuft gerade ein asynchroner Kampf? Dann darf nicht zurueckgespult werden. */
-    private volatile boolean combatRunning = false;
+    private final int seatPreference;
+    /**
+     * Darf ein NEUES Spiel gestartet werden, obwohl round > 0 ist?
+     * Wird beim Verlassen eines laufenden Spiels gesetzt (leave -> Neuanmeldung
+     * = Rematch). Nach einem regulaeren Spielende ohne leave gibt es keinen
+     * automatischen Neustart.
+     */
+    private boolean rematchAllowed = false;
+    /**
+     * Fuehrt die Engine Kaempfe asynchron aus (Default: ja - RMI-Pfad, um
+     * Deadlocks beim Ruecksprung der Callbacks zu vermeiden).
+     * Der JMS-Pfad schaltet das ab (setCombatAsync(false)): dort muss EIN
+     * Kommando EINEN abgeschlossenen Zustandsuebergang ergeben, sonst waere
+     * der uebertragene Consit unvollstaendig (verlorene Updates beim Primärwechsel).
+     */
+    private boolean combatAsync = true;
     // AI-GENERATED-END
 
     // AI-GENERATED-START: Konstruktoren - Bestandskonstruktoren delegieren - 2026-11-02 12:41 CET
-    /** Erstellt die GameEngine (lokal, ohne RMI-Export). */
+    /**
+     * Erstellt eine LEERE GameEngine (Praktikum 3, JMS-Pfad):
+     * beide Sitzplaetze sind frei, die Clients melden sich per join() an.
+     */
+    public GameEngine() {
+        this(-1);
+    }
+
+    /**
+     * Erstellt eine leere GameEngine mit bevorzugtem Sitzplatz fuer join()
+     * (LocalServer: der eigene Client bekommt immer den Platz seiner Server-ID).
+     */
+    public GameEngine(int seatPreference) {
+        this.seatPreference = seatPreference;
+        this.factory = new UnitFactory(new Random());
+        this.players = new Player[] {new Player(0, null), new Player(1, null)};
+    }
+
+    /** Erstellt die GameEngine (lokal, ohne RMI-Export). Beide Plaetze sind belegt. */
     protected GameEngine(String name0, String name1) {
         this(name0, name1, new UnitFactory(new Random()));
     }
@@ -67,8 +108,14 @@ public class GameEngine implements GameService {
 
     /** Mit eigener Factory (z.B. fuer deterministische Tests). */
     protected GameEngine(String name0, String name1, UnitFactory factory) {
+        this.seatPreference = -1;
         this.factory = factory;
         players = new Player[] {new Player(0, name0), new Player(1, name1)};
+        // Bestandskonstruktoren (RMI/lokal): beide Plaetze gelten als beigetreten.
+        players[0].joined = true;
+        players[1].joined = true;
+        clientIds[0] = "fixed-0";
+        clientIds[1] = "fixed-1";
     }
     // AI-GENERATED-END
 
@@ -105,6 +152,7 @@ public class GameEngine implements GameService {
     private static final class PlayerSnapshot {
         private final int id;
         private final String name;
+        private final boolean joined;
         private final int hp;
         private final int gold;
         private final int level;
@@ -116,6 +164,7 @@ public class GameEngine implements GameService {
         private PlayerSnapshot(Player p) {
             this.id = p.id;
             this.name = p.name;
+            this.joined = p.joined;
             this.hp = p.hp;
             this.gold = p.gold;
             this.level = p.level;
@@ -146,6 +195,8 @@ public class GameEngine implements GameService {
         for (int i = 0; i < players.length; i++) {
             Player p = players[i];
             PlayerSnapshot s = snapshot.players[i];
+            p.name = s.name;
+            p.joined = s.joined;
             p.hp = s.hp;
             p.gold = s.gold;
             p.level = s.level;
@@ -160,30 +211,46 @@ public class GameEngine implements GameService {
         factory.restoreRng(snapshot.rngState);
         factory.restoreNextId(snapshot.nextUnitId);
     }
-
-    /** Aktiviert den Replay-Modus: keine Callbacks, Kaempfe laufen synchron. */
-    public void beginReplay() {
-        replaying = true;
-    }
-
-    /** Beendet den Replay-Modus. */
-    public void endReplay() {
-        replaying = false;
-    }
-
-    public boolean isReplaying() {
-        return replaying;
-    }
-
-    /** Laeuft gerade ein asynchroner Kampf? */
-    public boolean isCombatRunning() {
-        return combatRunning;
-    }
     // AI-GENERATED-END
 
     // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
-    public synchronized void start() {
+    /**
+     * Startet das erste Spiel (Runde 1).
+     *
+     * @return true, wenn das Spiel gestartet wurde; false, wenn die Startbedingungen
+     *         ({@link #canStart()}) nicht erfuellt sind (z.B. weil ein anderer
+     *         Server das Spiel bereits gestartet hat).
+     */
+    public synchronized boolean start() {
+        if (!canStart()) return false;
+        rematchAllowed = false;
         startRound();
+        return true;
+    }
+
+    /**
+     * Duerfen die Plaetze belegt und ein (Neu-)Spiel gestartet werden?
+     * Beide Spieler muessen beigetreten sein, es darf kein laufendes Spiel
+     * geben, und nach einem laufenden Spiel erst nach einem leave+join (Rematch).
+     */
+    public synchronized boolean canStart() {
+        return players[0].joined && players[1].joined && !isRunning()
+                && (round == 0 || rematchAllowed);
+    }
+
+    /** Aktuelle Runde (0 = Spiel noch nicht gestartet). */
+    public synchronized int currentRound() {
+        return round;
+    }
+
+    /** Laeuft gerade ein Spiel (gestartet und nicht vorbei)? */
+    public synchronized boolean isRunning() {
+        return round > 0 && !gameOver;
+    }
+
+    /** Sind beide Sitzplaetze belegt? */
+    public synchronized boolean bothJoined() {
+        return players[0].joined && players[1].joined;
     }
 
     @Override
@@ -197,6 +264,122 @@ public class GameEngine implements GameService {
                 + listeners.size() + " Listener.");
         // AI-GENERATED-END
     // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
+    }
+
+    // ---------- Beitritt / Verlassen (Praktikum 3) ----------
+
+    /**
+     * Ein Client tritt dem Spiel bei und bekommt den ersten freien Sitzplatz
+     * (bevorzugt den {@code seatPreference}-Platz, damit sich die beiden lokalen
+     * Server nie um denselben Platz raufen).
+     *
+     * @return die zugewiesene Spieler-ID (0 oder 1)
+     * @throws GameRuleException wenn beide Plaetze belegt sind
+     */
+    @Override
+    public synchronized int join(String clientId, String name) throws GameRuleException {
+        // Reconnect: dieselbe Client-ID bekommt ihren alten Platz zurueck.
+        for (int i = 0; i < 2; i++) {
+            if (players[i].joined && clientId != null && clientId.equals(clientIds[i])) {
+                return i;
+            }
+        }
+        int seat = pickSeat();
+        if (seat < 0) throw new GameRuleException("Spiel ist voll - beide Plaetze sind belegt");
+
+        players[seat].resetStats(name);
+        players[seat].joined = true;
+        clientIds[seat] = clientId;
+        System.out.println("[JOIN] " + clientId + " belegt Sitz " + seat
+                + " (Name: " + players[seat].name + ")");
+
+        fire(l -> l.onPlayerJoined(seat, players[seat].name));
+        // Der Start erfolgt NICHT hier: nur der Server, dessen eigener Client
+        // Sitz 0 hat, startet das Spiel (siehe LocalServer.shouldStart()),
+        // sonst starteten BEIDE Replikas mit unterschiedlichem RNG-Zustand.
+        return seat;
+    }
+
+    /**
+     * Der Spieler mit der ID verlaesst das Spiel; der Platz wird frei.
+     * Laeuft noch ein Spiel, endet es mit dem verbleibenden Spieler als Gewinner.
+     */
+    @Override
+    public synchronized void leave(int playerId) throws GameRuleException {
+        Player p = player(playerId);
+        if (!p.joined) throw new GameRuleException("Spieler " + playerId + " ist nicht beigetreten");
+
+        boolean wasRunning = isRunning();
+        p.joined = false;
+        p.ready = false;
+        clientIds[playerId] = null;
+        if (round > 0) rematchAllowed = true; // leave + join = Rematch
+        System.out.println("[LEAVE] Spieler " + playerId + " (" + p.name + ") verlaesst das Spiel"
+                + (wasRunning ? " - laufendes Spiel wird beendet" : ""));
+
+        fire(l -> l.onPlayerLeft(playerId));
+        if (wasRunning) {
+            gameOver = true;
+            winnerName = players[1 - playerId].name;
+            fire(l -> l.onGameOver(winnerName));
+        }
+    }
+
+    /** Erster freier Platz (bevorzugt die eigene Server-ID), -1 wenn keiner frei. */
+    private int pickSeat() {
+        if (seatPreference >= 0 && !players[seatPreference].joined) return seatPreference;
+        for (int i = 0; i < 2; i++) {
+            if (!players[i].joined) return i;
+        }
+        return -1;
+    }
+
+    // ---------- Replikation: Zustand exportieren/anwenden (Praktikum 3) ----------
+
+    /**
+     * Liefert den vollstaendigen, spieler-unabhaengigen Spielstand
+     * (Nutzlast des {@link ConsitDTO} fuer die Server-Server-Replikation).
+     */
+    public synchronized ReplicaStateDto exportState() {
+        return new ReplicaStateDto(round, turn, gameOver, winnerName,
+                players[0].joined, players[1].joined,
+                players[0].toDto(false), players[1].toDto(false),
+                factory.rngState(), factory.nextId());
+    }
+
+    /**
+     * Wendet einen uebertragenen Spielstand an (State-basierte Replikation).
+     *
+     * Es werden bewusst KEINE Callbacks ausgeloest - der empfangende Server
+     * spielt die mitgelieferten {@link CallbackEventDto}s selbst an seinen
+     * Client ab (siehe LocalServer.update()).
+     */
+    public synchronized void applyState(ReplicaStateDto s) {
+        this.round = s.round();
+        this.turn = s.turn();
+        this.gameOver = s.gameOver();
+        this.winnerName = s.winnerName();
+        if (s.p0() != null) players[0].applyDto(s.p0(), s.p0Joined());
+        else players[0].joined = s.p0Joined();
+        if (s.p1() != null) players[1].applyDto(s.p1(), s.p1Joined());
+        else players[1].joined = s.p1Joined();
+        factory.restoreRng(s.rngState());
+        factory.restoreNextId(s.nextUnitId());
+    }
+
+    /** Setzt, ob Kaempfe asynchron laufen sollen (JMS-Pfad: false, siehe Feld-Doku). */
+    public synchronized void setCombatAsync(boolean async) {
+        this.combatAsync = async;
+    }
+
+    /** Feuert einen Callback an alle Listener (Exception abgefangen). */
+    private void fire(java.util.function.Consumer<GameListener> callback) {
+        for (GameListener l : listeners) {
+            try { callback.accept(l); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
+            }
+        }
     }
 
     // ---------- Befehle (vom Client aufgerufen) ----------
@@ -335,35 +518,32 @@ public class GameEngine implements GameService {
             result = p.toDto(false);
         } // Lock wird hier freigegeben, VOR den Callbacks
 
-        // AI-GENERATED-START: Replay-Modus unterdrueckt Client-Callbacks - 2026-11-15 CET
         // Callbacks AUSSERHALB des Locks senden, damit Clients getState() aufrufen koennen.
-        // Im Replay-Modus (Verzoegerungskompensation) werden sie unterdrueckt.
-        if (!replaying) {
-            for (GameListener l : listeners) {
-                try { l.onTurnChanged(turnValue); }
-                catch (Exception e) {
-                    System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                }
+        for (GameListener l : listeners) {
+            try { l.onTurnChanged(turnValue); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
+            }
+        }
+
+        // AI-GENERATED-START: Kampf-Modus asynchron/synchron (JMS: synchron) - 2026-12-05 CET
+        // Callbacks AUSSERHALB des Locks senden, damit Clients getState() aufrufen koennen.
+        // Kampf-Start:
+        //  - asynchron (RMI/lokal): Deadlock-Vermeidung, die Clients warten auf die
+        //    ready()-Antwort, waehrend die Callbacks zuruecklaufen wuerden;
+        //  - synchron (JMS-Pfad, LocalServer): EIN Kommando muss EINEN vollstaendigen
+        //    Zustandsuebergang ergeben, damit der Consit nach ready() alle Effekte
+        //    (Kampf, Rundenwechsel) enthaelt - sonst ginge beim Primärwechsel
+        //    der Zustand des laufenden Kampfes verloren.
+        if (bothReady) {
+            if (combatAsync) {
+                Thread combatThread = new Thread(this::resolveCombatInternal, "combat");
+                combatThread.start();
+            } else {
+                resolveCombatInternal();
             }
         }
         // AI-GENERATED-END
-        // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
-        // Kampf asynchron starten, um Deadlock zu vermeiden:
-        // Die Clients warten auf die ready()-Antwort. Wenn wir resolveCombat() synchron
-        // aufrufen, versuchen die Callbacks (onCombatFrames, onCombatFinished) zurueck
-        // zu den Clients zu gehen, die aber noch auf ready() warten -> Deadlock.
-        // Waehrend eines Replays laeuft der Kampf synchron, weil ohnehin keine
-        // Callbacks gesendet werden duerfen (sonst Deadlock-Gefahr wie oben).
-        if (bothReady) {
-            // AI-GENERATED-START: Kampf im Replay synchron ausfuehren - 2026-11-15 CET
-            if (replaying) {
-                resolveCombat();
-            } else {
-                Thread combatThread = new Thread(this::resolveCombat, "combat");
-                combatThread.start();
-            }
-            // AI-GENERATED-END
-        }
         return result;
     }
 
@@ -420,6 +600,8 @@ public class GameEngine implements GameService {
 
     private Player activePlayer(int id) throws GameRuleException {
         Player p = player(id);
+        if (!p.joined) throw new GameRuleException("Spieler ist nicht beigetreten");
+        if (round == 0) throw new GameRuleException("Das Spiel hat noch nicht begonnen");
         if (gameOver) throw new GameRuleException("Das Spiel ist vorbei");
         if (p.ready) throw new GameRuleException("Du bist bereits bereit - warte auf den Gegner");
         if (id != turn) throw new GameRuleException("Du bist nicht dran — " + players[turn].name + " ist am Zug");
@@ -491,18 +673,13 @@ public class GameEngine implements GameService {
                         removeAnywhere(p, b);
                         removeAnywhere(p, c);
                         merged = true;
-                        // AI-GENERATED-END
-                        // AI-GENERATED-START: Im Replay-Modus keine Unit-Callbacks senden - 2026-11-15 CET
-                        // Im Replay-Modus keine Callbacks senden.
-                        if (!replaying) {
-                            for (GameListener l : listeners) {
-                                try { l.onUnitCombined(p.id, a.name, a.star); }
-                                catch (Exception e) {
-                                    System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                                }
+                        // Callbacks immer senden (Replay-Modus entfaellt in Praktikum 3)
+                        for (GameListener l : listeners) {
+                            try { l.onUnitCombined(p.id, a.name, a.star); }
+                            catch (Exception e) {
+                                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
                             }
                         }
-                        // AI-GENERATED-END
                         // AI-GENERATED-START: Bestandscode aus Basis-Commit d7ee115 (vor Branch client-server) - 2026-10-29
                         break outer;
                     }
@@ -531,35 +708,20 @@ public class GameEngine implements GameService {
             turnPlayer = turn;
         } // Lock wird hier freigegeben, VOR den Callbacks
 
-        // AI-GENERATED-START: Replay-Modus unterdrueckt Runden-Callbacks - 2026-11-15 CET
         // Callbacks AUSSERHALB des Locks senden
-        if (!replaying) {
-            for (GameListener l : listeners) {
-                try { l.onRoundStarted(roundNum); }
-                catch (Exception e) {
-                    System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                }
-            }
-            for (GameListener l : listeners) {
-                try { l.onTurnChanged(turnPlayer); }
-                catch (Exception e) {
-                    System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                }
+        for (GameListener l : listeners) {
+            try { l.onRoundStarted(roundNum); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
             }
         }
-        // AI-GENERATED-END
-    }
-
-    // AI-GENERATED-START: Kampfstatus tracken, damit waehrend eines Kampfes nicht zurueckgespult wird - 2026-11-15 CET
-    private void resolveCombat() {
-        combatRunning = true;
-        try {
-            resolveCombatInternal();
-        } finally {
-            combatRunning = false;
+        for (GameListener l : listeners) {
+            try { l.onTurnChanged(turnPlayer); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
+            }
         }
     }
-    // AI-GENERATED-END
 
     private void resolveCombatInternal() {
         // Kampf-Simulation und Daten-Updates unter Lock, um Datenrennen zu vermeiden.
@@ -611,35 +773,29 @@ public class GameEngine implements GameService {
             winner = winnerName;
         } // Lock wird hier freigegeben, VOR den Callbacks
 
-        // AI-GENERATED-START: Replay-Modus unterdrueckt Kampf-Callbacks, ein Refresh am Ende - 2026-11-15 CET
         // Callbacks AUSSERHALB des Locks senden — Clients koennen jetzt getState() aufrufen.
-        // Im Replay-Modus werden sie unterdrueckt; der Server sendet danach genau
-        // einen onStateRefresh an alle Clients.
-        if (!replaying) {
+        for (GameListener l : listeners) {
+            try { l.onCombatFrames(round, frames); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
+            }
+        }
+
+        for (GameListener l : listeners) {
+            try { l.onCombatFinished(result); }
+            catch (Exception e) {
+                System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
+            }
+        }
+
+        if (isGameOver) {
             for (GameListener l : listeners) {
-                try { l.onCombatFrames(round, frames); }
+                try { l.onGameOver(winner); }
                 catch (Exception e) {
                     System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                }
-            }
-
-            for (GameListener l : listeners) {
-                try { l.onCombatFinished(result); }
-                catch (Exception e) {
-                    System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                }
-            }
-
-            if (isGameOver) {
-                for (GameListener l : listeners) {
-                    try { l.onGameOver(winner); }
-                    catch (Exception e) {
-                        System.err.println("Listener-Callback fehlgeschlagen: " + e.getMessage());
-                    }
                 }
             }
         }
-        // AI-GENERATED-END
         if (!isGameOver) {
             // startRound() ist nicht synchronized und sendet Callbacks ebenfalls außerhalb des Locks
             startRound();

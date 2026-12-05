@@ -3,23 +3,27 @@ import jakarta.jms.*;
 import javax.swing.SwingUtilities;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * JMS-Client fuer Mini-TFT.
+ * JMS-Client fuer Mini-TFT (C-S-Contract, Praktikum 3).
  *
  * Ersetzt RmiClient: statt RMI-Stub wird ein JMS-Producer verwendet, um
- * Befehle asynchron an den Server zu senden. Callbacks werden ueber eine
- * eigene Reply-Queue empfangen.
+ * Befehle asynchron an den lokalen Server des Clients zu senden. Callbacks
+ * werden ueber eine eigene Reply-Queue empfangen.
  *
- * Architektur:
- *   Client --(JmsMessage/COMMAND)--> Queue: mini-tft/commands
- *   Client <--(JmsMessage/CALLBACK)-- Queue: mini-tft/reply/<clientId>
+ * Architektur (Praktikum 3):
+ *   Client --(JmsMessage/COMMAND)--> Queue: mini-tft/c2s/<serverId>
+ *   Client <--(JmsMessage/CALLBACK)-- Queue: mini-tft/reply/<clientId>/<sessionId>
+ *
+ * Der Client hat KEINE Vektoruhr mehr: er spricht ausschliesslich mit seinem
+ * lokalen Server (gleicher Prozess, keine Netzverzoegerung). Vektoruhren gibt
+ * es nur noch zwischen den Servern (siehe ConsitDTO).
  *
  * Verwendung:
- *   JmsClient client = new JmsClient();
+ *   JmsClient client = new JmsClient("swing-player-0", "server-0");
  *   client.connect();
- *   client.buy(0, 1);
+ *   int seat = client.join(client.getClientId(), "Alice");
+ *   client.buy(seat, 1);
  *   client.registerListener(myListener);
  *   // ...
  *   client.close();
@@ -27,6 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class JmsClient {
 
     private final String clientId;
+    /** Server-ID des lokalen Servers ("server-0"/"server-1"); bestimmt die C-S-Queue. */
+    private final String serverId;
     private Connection connection;
     private Session session;
     private MessageProducer commandProducer;
@@ -36,55 +42,24 @@ public class JmsClient {
 
     /**
      * ID dieser Client-Session. Jeder Programmstart bekommt eine neue Session,
-     * damit der Server die Vektoruhr nach einem Reconnect zuruecksetzen kann
-     * und keine alten Callbacks aus einer frueheren Session zugestellt werden.
+     * damit der Server Callbacks einer frueheren Session nicht neu zustellt.
      */
     private final String sessionId = UUID.randomUUID().toString();
 
     /** Name der session-eigenen Reply-Queue (verhindert das Replay alter Nachrichten). */
     private String sessionReplyQueue() {
-        return JmsConfig.REPLY_QUEUE_PREFIX + clientId + "/" + sessionId;
+        return JmsConfig.replyQueue(clientId, sessionId);
     }
 
     /**
-     * Lokale Vektoruhr des Clients: [Server_Tick, P1_Tick, P2_Tick].
-     * Wird bei jedem gesendeten Befehl inkrementiert und bei empfangenen
-     * Callbacks mit der Server-Uhr verschmolzen.
-     */
-    private final VectorClock localClock = new VectorClock();
-
-    /**
-     * Der Index dieses Clients in der Vektoruhr.
-     * Wird vom Server beim ersten Befehl zugewiesen (1 oder 2).
-     * -1 bedeutet: noch nicht bekannt (wird beim ersten Callback ermittelt).
-     */
-    private volatile int myVcIndex = -1;
-
-    /**
-     * Erstellt einen Client mit einer zufaelligen ID.
-     */
-    public JmsClient() {
-        this.clientId = "client-" + UUID.randomUUID().toString().substring(0, 8);
-    }
-
-    /**
-     * Erstellt einen Client mit einer expliziten ID und einem Vektoruhr-Index.
-     * Der Index bestimmt, welche Position in der Vektoruhr diesem Client zugeordnet ist.
+     * Erstellt einen Client, der mit dem lokalen Server {@code serverId} spricht.
      *
      * @param clientId  die eindeutige Client-ID
-     * @param vcIndex   der Index in der Vektoruhr (1 fuer Spieler 0, 2 fuer Spieler 1)
+     * @param serverId  die ID des lokalen Servers ("server-0"/"server-1")
      */
-    public JmsClient(String clientId, int vcIndex) {
+    public JmsClient(String clientId, String serverId) {
         this.clientId = clientId;
-        this.myVcIndex = vcIndex;
-    }
-
-    /**
-     * Erstellt einen Client mit einer expliziten ID.
-     * Der Vektoruhr-Index wird automatisch beim ersten Callback ermittelt.
-     */
-    public JmsClient(String clientId) {
-        this.clientId = clientId;
+        this.serverId = serverId;
     }
 
     /**
@@ -98,8 +73,8 @@ public class JmsClient {
         connection = factory.createConnection();
         session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
 
-        // Producer fuer Befehle (Client -> Server)
-        Destination commandQueue = session.createQueue(JmsConfig.COMMAND_QUEUE);
+        // Producer fuer Befehle (Client -> lokaler Server)
+        Destination commandQueue = session.createQueue(JmsConfig.c2sQueue(serverId));
         commandProducer = session.createProducer(commandQueue);
 
         // Consumer fuer Callbacks (Server -> Client, session-eigene Reply-Queue)
@@ -112,27 +87,6 @@ public class JmsClient {
                 try {
                     String json = txtMsg.getText();
                     JmsMessage jmsMsg = JmsMessage.fromJson(json);
-
-                    // VEKTORUHR: Bei empfangenen Callbacks die lokale Uhr mit der Server-Uhr merge-n
-                    VectorClock serverClock = jmsMsg.vectorClock();
-                    if (serverClock != null) {
-                        synchronized (localClock) {
-                            VectorClock before = localClock.clone();
-                            localClock.getInternalTicks(); // ensure access
-                            // Elementweises Maximum (merge)
-                            for (int i = 0; i < VectorClock.SIZE; i++) {
-                                int serverVal = serverClock.get(i);
-                                int localVal = localClock.get(i);
-                                if (serverVal > localVal) {
-                                    // Lokale Uhr auf Server-Wert setzen
-                                    localClock.getInternalTicks()[i] = serverVal;
-                                }
-                            }
-                            System.out.println("  [VC-Client] Callback empfangen, Uhr merged: " + before
-                                    + " -> " + localClock);
-                        }
-                    }
-
                     dispatchCallback(jmsMsg);
                 } catch (Exception e) {
                     System.err.println("Fehler beim Verarbeiten der Callback-Nachricht: " + e.getMessage());
@@ -142,12 +96,12 @@ public class JmsClient {
 
         connection.start();
         System.out.println("JMS-Client verbunden (ID: " + clientId + ")");
-        System.out.println("  Befehle -> " + JmsConfig.COMMAND_QUEUE);
+        System.out.println("  Befehle -> " + JmsConfig.c2sQueue(serverId));
         System.out.println("  Callbacks <- " + sessionReplyQueue());
     }
 
     /**
-     * Registriert einen GameListener, der die Callbacks empfängt.
+     * Registriert einen GameListener, der die Callbacks empfaengt.
      */
     public void registerListener(GameListener gameListener) {
         this.listener = gameListener;
@@ -163,66 +117,22 @@ public class JmsClient {
 
     // ---------- Spielbefehle (Client -> Server) ----------
 
-    // AI-GENERATED-START: Verzoegerte Befehle ueber ActiveMQ-Scheduler (Delayed Delivery) - 2026-11-15 CET
     private void sendCommand(String action, int playerId, int... args) throws JMSException {
-        sendCommandInternal(action, playerId, 0L, args);
-    }
-
-    /**
-     * Sendet einen Befehl mit Verzoegerung ueber den ActiveMQ-Scheduler.
-     * Die Vektoruhr wird beim Senden eingefroren; genau dadurch kommt die
-     * Nachricht spaeter mit einem "alten" Tick an und loest die
-     * serverseitige Verzoegerungskompensation aus.
-     */
-    public void sendCommandDelayed(String action, long delayMs, int playerId, int... args) throws JMSException {
-        if (delayMs <= 0) {
-            sendCommandInternal(action, playerId, 0L, args);
-        } else {
-            sendCommandInternal(action, playerId, delayMs, args);
-        }
-    }
-
-    /** Kauft eine Einheit verzoegert (Demo der Delayed Delivery). */
-    public void buyDelayed(int playerId, int slot, long delayMs) throws JMSException {
-        sendCommandDelayed("buy", delayMs, playerId, slot);
-    }
-    // AI-GENERATED-END
-
-    private void sendCommandInternal(String action, int playerId, long delayMs, int... args) throws JMSException {
         if (closed.get()) throw new java.lang.IllegalStateException("Client ist geschlossen");
 
-        // VEKTORUHR: Eigene Uhr inkrementieren und in Nachricht einbetten
-        VectorClock clockToSend;
-        synchronized (localClock) {
-            if (myVcIndex >= 0) {
-                localClock.increment(myVcIndex);
-            }
-            clockToSend = localClock.clone();
-        }
-
-        System.out.println("  [VC-Client] Befehl senden: " + action
-                + (delayMs > 0 ? " (verzoegert um " + delayMs + " ms)" : "")
-                + " | Uhr: " + clockToSend);
-
-        JmsMessage msg = new JmsMessage(clientId, playerId, action, clockToSend, args);
+        JmsMessage msg = new JmsMessage(clientId, playerId, action, args);
         TextMessage textMessage = session.createTextMessage(msg.toJson());
-        // AI-GENERATED-START: Correlation-ID und beschreibende JMS-Properties - 2026-11-15 CET
-        attachCommandProperties(textMessage, action, playerId, clockToSend, delayMs);
-        // AI-GENERATED-END
+        attachCommandProperties(textMessage, action, playerId);
         commandProducer.send(textMessage);
     }
 
-    public void buy(int playerId, int slot) throws JMSException {
-        sendCommand("buy", playerId, slot);
-    }
-
-    // AI-GENERATED-START: JMS-Properties inkl. AMQ_SCHEDULED_DELAY und Correlation-ID - 2026-11-15 CET
+    // AI-GENERATED-START: JMS-Properties (Correlation-ID, beschreibend fuer die Konsole) - 2026-11-15 CET
     /**
      * Setzt aussagekraeftige JMS-Properties, damit die ActiveMQ-Web-Konsole
-     * Aktion, Spieler, Vektoruhr und Correlation-ID direkt anzeigen kann.
+     * Aktion, Spieler und Correlation-ID direkt anzeigen kann.
      */
-    private void attachCommandProperties(TextMessage textMessage, String action, int playerId,
-                                         VectorClock clock, long delayMs) throws JMSException {
+    private void attachCommandProperties(TextMessage textMessage, String action, int playerId)
+            throws JMSException {
         String correlationId = UUID.randomUUID().toString();
         textMessage.setJMSCorrelationID(correlationId);
         textMessage.setStringProperty("action", action);
@@ -230,13 +140,12 @@ public class JmsClient {
         textMessage.setStringProperty("clientId", clientId);
         textMessage.setStringProperty("sessionId", sessionId);
         textMessage.setStringProperty("correlationId", correlationId);
-        if (clock != null) textMessage.setStringProperty("vectorClock", clock.toJson());
-        if (delayMs > 0) {
-            // ActiveMQ-Scheduler: Nachricht erst nach delayMs zustellen.
-            textMessage.setLongProperty("AMQ_SCHEDULED_DELAY", delayMs);
-        }
     }
     // AI-GENERATED-END
+
+    public void buy(int playerId, int slot) throws JMSException {
+        sendCommand("buy", playerId, slot);
+    }
 
     public void sell(int playerId, int index) throws JMSException {
         sendCommand("sell", playerId, index);
@@ -270,29 +179,88 @@ public class JmsClient {
         sendCommand("ready", playerId);
     }
 
+    // AI-GENERATED-START: join/leave - Beitritt/Verlassen des Spiels (Praktikum 3) - 2026-12-05 CET
+    /**
+     * Tritt dem Spiel bei (synchrones Request/Reply wie getState).
+     *
+     * Der Server vergibt den ersten freien Sitzplatz und antwortet mit der
+     * Spieler-ID ueber eine temporare Reply-Queue (Correlation-ID Selektor).
+     *
+     * @return die zugewiesene Spieler-ID (0 oder 1)
+     */
+    public int join(String clientId, String name)
+            throws GameRuleException, JMSException, InterruptedException {
+        if (closed.get()) throw new java.lang.IllegalStateException("Client ist geschlossen");
+
+        TemporaryQueue tempQueue = session.createTemporaryQueue();
+        String correlationId = UUID.randomUUID().toString();
+        MessageConsumer tempConsumer = session.createConsumer(tempQueue,
+                "JMSCorrelationID = '" + correlationId + "'");
+
+        final String[] result = new String[1];
+        final GameRuleException[] error = new GameRuleException[1];
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+
+        tempConsumer.setMessageListener(msg -> {
+            try {
+                if (msg instanceof TextMessage txtMsg) {
+                    JmsMessage jmsMsg = JmsMessage.fromJson(txtMsg.getText());
+                    if ("joinReply".equals(jmsMsg.action())) {
+                        result[0] = jmsMsg.payload();
+                    } else if ("error".equals(jmsMsg.action())) {
+                        error[0] = new GameRuleException(jmsMsg.payload());
+                    }
+                    latch.countDown();
+                }
+            } catch (Exception e) {
+                error[0] = new GameRuleException("Antwort konnte nicht gelesen werden: " + e.getMessage());
+                latch.countDown();
+            }
+        });
+
+        JmsMessage msg = JmsMessage.commandWithPayload(clientId, -1, "join", name);
+        TextMessage textMessage = session.createTextMessage(msg.toJson());
+        textMessage.setJMSReplyTo(tempQueue);
+        textMessage.setJMSCorrelationID(correlationId);
+        textMessage.setStringProperty("action", "join");
+        textMessage.setStringProperty("clientId", clientId);
+        textMessage.setStringProperty("sessionId", sessionId);
+        textMessage.setStringProperty("correlationId", correlationId);
+        commandProducer.send(textMessage);
+
+        boolean received = latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        tempConsumer.close();
+        tempQueue.delete();
+
+        if (!received) throw new GameRuleException("Keine Antwort vom Server (Timeout nach 5s)");
+        if (error[0] != null) throw error[0];
+        if (result[0] == null) throw new GameRuleException("Ungueltige join-Antwort vom Server");
+        return Integer.parseInt(result[0]);
+    }
+
+    /**
+     * Verlaesst das Spiel (asynchron, fire & forget). Wird beim Schliessen
+     * des Fensters gesendet; der Platz wird freigegeben.
+     */
+    public void leave(int playerId) throws JMSException {
+        sendCommand("leave", playerId);
+    }
+    // AI-GENERATED-END
+
     /**
      * Fragt den aktuellen Spielstand vom Server ab (synchrones Request/Reply).
      *
-     * Sendet einen "getState"-Befehl und wartet auf die Antwort via einer
-     * temporären Reply-Queue. Blockiert bis die Antwort eintrifft oder ein
-     * Timeout (5 Sekunden) erreicht wird.
-     *
      * @return der aktuelle GameStateDto
-     * @throws JMSException bei Verbindungsfehlern
-     * @throws java.lang.IllegalStateException wenn kein Antwort innerhalb des Timeouts eintrifft
      */
-    public GameStateDto getState(int playerId) throws JMSException, InterruptedException, java.lang.IllegalStateException {
+    public GameStateDto getState(int playerId)
+            throws JMSException, InterruptedException, java.lang.IllegalStateException {
         if (closed.get()) throw new java.lang.IllegalStateException("Client ist geschlossen");
 
-        // AI-GENERATED-START: Request/Reply mit Correlation-ID-Selektor - 2026-11-15 CET
         // Request/Reply: temporaere Queue + Correlation-ID (JMS-Standardmuster).
         TemporaryQueue tempQueue = session.createTemporaryQueue();
         String correlationId = UUID.randomUUID().toString();
-
-        // Consumer filtert per Correlation-ID-Selektor auf genau diese Antwort.
         MessageConsumer tempConsumer = session.createConsumer(tempQueue,
                 "JMSCorrelationID = '" + correlationId + "'");
-        // AI-GENERATED-END
 
         // Antwort-Container
         final Object[] result = new Object[1];
@@ -318,15 +286,8 @@ public class JmsClient {
             }
         });
 
-        // VEKTORUHR: getState sendet die aktuelle lokale Uhr (ohne Inkrementierung — nur Lesebefehl)
-        VectorClock clockToSend;
-        synchronized (localClock) {
-            clockToSend = localClock.clone();
-        }
-
-        // AI-GENERATED-START: Reply-Queue, Correlation-ID und Properties fuer getState - 2026-11-15 CET
-        // Request mit Vektoruhr, JMSReplyTo und JMSCorrelationID senden
-        JmsMessage msg = new JmsMessage(clientId, playerId, "getState", clockToSend, new int[]{playerId});
+        // Request mit JMSReplyTo und JMSCorrelationID senden
+        JmsMessage msg = new JmsMessage(clientId, playerId, "getState", playerId);
         TextMessage textMessage = session.createTextMessage(msg.toJson());
         textMessage.setJMSReplyTo(tempQueue);
         textMessage.setJMSCorrelationID(correlationId);
@@ -335,9 +296,7 @@ public class JmsClient {
         textMessage.setStringProperty("clientId", clientId);
         textMessage.setStringProperty("sessionId", sessionId);
         textMessage.setStringProperty("correlationId", correlationId);
-        if (clockToSend != null) textMessage.setStringProperty("vectorClock", clockToSend.toJson());
         commandProducer.send(textMessage);
-        // AI-GENERATED-END
 
         // Auf Antwort warten (Timeout: 5 Sekunden)
         boolean received = latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -351,13 +310,13 @@ public class JmsClient {
             throw new RuntimeException("Fehler vom Server: " + error[0].getMessage(), error[0]);
         }
         if (result[0] == null) {
-            throw new java.lang.IllegalStateException("Ungültige Antwort vom Server erhalten");
+            throw new java.lang.IllegalStateException("Ungueltige Antwort vom Server erhalten");
         }
         return (GameStateDto) result[0];
     }
 
     /**
-     * Schließt die JMS-Verbindung und räumt alle Ressourcen auf.
+     * Schliesst die JMS-Verbindung und raeumt alle Ressourcen auf.
      */
     public void close() {
         if (closed.compareAndSet(false, true)) {
@@ -391,6 +350,23 @@ public class JmsClient {
                         catch (Exception e) { System.err.println("Callback onTurnChanged: " + e.getMessage()); }
                     });
                 }
+                // AI-GENERATED-START: onPlayerJoined/onPlayerLeft (Praktikum 3) - 2026-12-05 CET
+                case "onPlayerJoined" -> {
+                    int pid = msg.arg(0);
+                    final String name = msg.payload() != null ? msg.payload() : "";
+                    SwingUtilities.invokeLater(() -> {
+                        try { listener.onPlayerJoined(pid, name); }
+                        catch (Exception e) { System.err.println("Callback onPlayerJoined: " + e.getMessage()); }
+                    });
+                }
+                case "onPlayerLeft" -> {
+                    int pid = msg.arg(0);
+                    SwingUtilities.invokeLater(() -> {
+                        try { listener.onPlayerLeft(pid); }
+                        catch (Exception e) { System.err.println("Callback onPlayerLeft: " + e.getMessage()); }
+                    });
+                }
+                // AI-GENERATED-END
                 case "onUnitCombined" -> {
                     int pid = msg.arg(0);
                     final String name;
@@ -436,27 +412,14 @@ public class JmsClient {
                         catch (Exception e) { System.err.println("Callback onGameOver: " + e.getMessage()); }
                     });
                 }
-                // AI-GENERATED-START: Callback onStateRefresh nach Rewind/Replay - 2026-11-15 CET
                 case "onStateRefresh" -> {
                     SwingUtilities.invokeLater(() -> {
                         try { listener.onStateRefresh(); }
                         catch (Exception e) { System.err.println("Callback onStateRefresh: " + e.getMessage()); }
                     });
                 }
-                // AI-GENERATED-END
                 case "error" -> {
                     String errorMessage = msg.payload();
-                    // Wurde der Befehl wegen der Vektoruhr abgelehnt, die eigene Uhr
-                    // auf den Serverstand ziehen. Sonst bleibt der Client dauerhaft
-                    // blockiert, weil jeder weitere Befehl erneut abgelehnt wird.
-                    if (errorMessage != null && errorMessage.contains("Vektoruhr")
-                            && msg.vectorClock() != null && myVcIndex >= 0) {
-                        synchronized (localClock) {
-                            int serverTick = msg.vectorClock().get(myVcIndex);
-                            localClock.getInternalTicks()[myVcIndex] = serverTick;
-                            System.out.println("  [VC-Client] Resync nach Ablehnung: eigener Tick -> " + serverTick);
-                        }
-                    }
                     SwingUtilities.invokeLater(() -> {
                         try {
                             javax.swing.JOptionPane.showMessageDialog(

@@ -9,7 +9,7 @@
  * Anwendung getrennt:
  *
  *   Client-GUI -- GameService --> JmsGameServiceStub -- JmsClient --> Broker
- *   Broker --> JmsServer --> JmsGameSkeleton -- GameService --> GameEngine
+ *   Broker --> LocalServer --> JmsGameSkeleton -- GameService --> GameEngine
  */
 public final class JmsGameSkeleton implements GameService {
 
@@ -19,13 +19,17 @@ public final class JmsGameSkeleton implements GameService {
         this.engine = engine;
     }
 
-    /** Zugriff auf die Engine fuer Snapshots/Replay (nur serverseitig). */
+    /** Zugriff auf die Engine (nur serverseitig, z.B. fuer exportState/applyState). */
     public GameEngine engine() {
         return engine;
     }
 
     /**
      * Uebersetzt einen Befehl aus einer JMS-Nachricht in einen GameService-Aufruf.
+     *
+     * "join" fehlt mit Absicht: der braucht clientId + Name und eine Reply-Antwort
+     * und wird vom LocalServer direkt ueber {@link #join(String, String)} abgewickelt
+     * (Request/Reply-Muster wie getState).
      */
     public PlayerDto dispatch(String action, int playerId, int[] args) throws GameRuleException {
         return switch (action) {
@@ -38,9 +42,25 @@ public final class JmsGameSkeleton implements GameService {
             case "levelup" -> levelUp(playerId);
             case "reroll" -> reroll(playerId);
             case "ready" -> ready(playerId);
+            case "leave" -> {
+                leave(playerId);
+                yield null;
+            }
             default -> throw new GameRuleException("Unbekannter Befehl: \"" + action + "\"");
         };
     }
+
+    // AI-GENERATED-START: join/leave (Praktikum 3) - 2026-12-05 CET
+    @Override
+    public int join(String clientId, String name) throws GameRuleException {
+        return engine.join(clientId, name);
+    }
+
+    @Override
+    public void leave(int playerId) throws GameRuleException {
+        engine.leave(playerId);
+    }
+    // AI-GENERATED-END
 
     @Override
     public PlayerDto buy(int playerId, int slot) throws GameRuleException {

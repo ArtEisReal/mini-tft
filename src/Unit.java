@@ -55,7 +55,22 @@ public class Unit {
     }
 
     public UnitDto toDto() {
-        return new UnitDto(id, name, cost, hp, attack, range, star, row, col);
+        return new UnitDto(id, name, cost, hp, attack, range, star, row, col, baseHp, baseAttack);
+    }
+
+    /**
+     * Baut die Einheit zurueck aus einem uebertragenen DTO (Server-Server-Replikation).
+     * Reihenfolge wichtig: Basiswerte zuerst, danach Stern/effektive Werte/Position,
+     * damit applyStar() die effektiven Werte nicht ueberschreibt.
+     */
+    public static Unit fromDto(UnitDto dto) {
+        Unit u = new Unit(dto.id(), dto.name(), dto.cost(), dto.baseHp(), dto.baseAttack(), dto.range());
+        u.star = dto.star();
+        u.hp = dto.hp();
+        u.attack = dto.attack();
+        u.row = dto.row();
+        u.col = dto.col();
+        return u;
     }
 
     /** Verkaufswert: 2-Sterne zahlt 3x, 3-Sterne 9x die Kosten zurueck. */

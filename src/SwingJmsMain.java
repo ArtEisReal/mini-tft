@@ -5,28 +5,30 @@ import java.awt.event.MouseEvent;
 import java.util.List;
 
 /**
- * Swing-GUI fuer Mini-TFT im JMS-Modus.
+ * Swing-GUI fuer Mini-TFT im JMS-Modus (Praktikum 3).
  *
- * Analog zu SwingMain, verwendet aber JmsClient statt RmiClient.
- * Jeder Client verbindet sich ueber ActiveMQ zum JmsServer und empfaengt
- * Callbacks asynchron via JMS.
+ * Jeder Spieler startet SEINEN lokalen Server (LocalServer) im selben Prozess
+ * und verbindet sich als Client ueber ActiveMQ damit (C-S-Contract). Die beiden
+ * Server replizieren ihren Zustand untereinander (S-S-Contract mit ConsitDTO).
  *
- * Startbefehl (Beispiel):
- *   java -cp out;... SwingJmsMain [SpielerID]
+ * Startbefehl (ein Prozess pro Spieler):
+ *   java -cp ... SwingJmsMain [ServerIndex]
  *
- * SpielerID: 0 oder 1 (Standard: 0).
+ * ServerIndex: 0 oder 1 (Standard: 0) - bestimmt serverId ("server-0"/"server-1")
+ * und die Sitzwahl des eigenen Clients.
  * Broker-URL: -Dminitft.brokerUrl=tcp://10.8.3.3:61616 (Standard, wie SwingMain).
  */
 public class SwingJmsMain extends JFrame implements GameListener {
 
-    /** Name des Spielers nach ID. */
+    /** Name des Spielers nach Sitzplatz. */
     private static final String[] NAMES = {"Spieler 0", "Spieler 1"};
 
+    private final LocalServer server;
     private final JmsClient client;
     // AI-GENERATED-START: Client-Stub statt GUI-internem Proxy - 2026-11-15 CET
     private final JmsGameServiceStub service;
     // AI-GENERATED-END
-    /** Spieler-ID dieses Clients (0 oder 1). */
+    /** Spieler-ID (Sitzplatz) dieses Clients (0 oder 1) - von join() vergeben. */
     private final int playerId;
 
     private static final Color[] COST_COLORS = {
@@ -48,22 +50,24 @@ public class SwingJmsMain extends JFrame implements GameListener {
     private final JPanel shopPanel = new JPanel(new GridLayout(1, GameEngine.SHOP_SIZE, 10, 10));
     private final JTextArea logArea = new JTextArea();
     private final JButton rerollBtn = new JButton("Reroll (" + GameEngine.REROLL_COST + " Gold)");
-    // AI-GENERATED-START: Button fuer Delayed-Delivery-Demo - 2026-11-15 CET
-    private final JButton delayedBuyBtn = new JButton("Kaufen Slot 1 (" + (JmsConfig.DEMO_DELAY_MS / 1000) + " s verzögert)");
+    // AI-GENERATED-START: Button fuer die S-S-Verzoegerungs-Demo (Praktikum 3) - 2026-12-05 CET
+    private final JButton ssDelayBtn = new JButton("Nächsten Consit um 3 s verzögern");
     // AI-GENERATED-END
     private final JButton readyBtn = new JButton("Fertig / Kampf starten");
 
     /**
      * Erstellt die JMS-GUI fuer einen Spieler.
      *
-     * @param client    der verbundene JmsClient
-     * @param service   das GameService-Proxy-Objekt (muss JMS-Befehle weiterleiten)
-     * @param playerId  die Spieler-ID (0 oder 1)
+     * @param server   der eigene LocalServer (fuer die Replikations-Demo)
+     * @param client   der verbundene JmsClient
+     * @param service  das GameService-Proxy-Objekt (muss JMS-Befehle weiterleiten)
+     * @param playerId die von join() vergebene Spieler-ID (Sitzplatz)
      */
     // AI-GENERATED-START: GUI nutzt JmsGameServiceStub - 2026-11-15 CET
-    public SwingJmsMain(JmsClient client, JmsGameServiceStub service, int playerId) {
+    public SwingJmsMain(LocalServer server, JmsClient client, JmsGameServiceStub service, int playerId) {
         // AI-GENERATED-END
         super("Mini-TFT (JMS) - Spieler " + playerId);
+        this.server = server;
         this.client = client;
         this.service = service;
         this.playerId = playerId;
@@ -114,15 +118,22 @@ public class SwingJmsMain extends JFrame implements GameListener {
         areas.add(shopPanel, BorderLayout.SOUTH);
 
         rerollBtn.addActionListener(e -> act(() -> service.reroll(playerId)));
-        delayedBuyBtn.setToolTipText("Demo der Delayed Delivery: Befehl wird beim Broker "
-                + (JmsConfig.DEMO_DELAY_MS / 1000) + " s zurueckgehalten. Danach sofort Reroll klicken.");
-        delayedBuyBtn.addActionListener(e -> actDelayedBuy());
+        // AI-GENERATED-START: S-S-Verzoegerung erzwingen -> Reihenfolge-Inversion (Praktikum 3) - 2026-12-05 CET
+        ssDelayBtn.setToolTipText("Verzoegert die naechste Server-Server-Nachricht um 3 s: "
+                + "die spaetere Seq kommt zuerst an und wird von der ReplicationManager "
+                + "in der Hold-back-Queue zurueckgehalten.");
+        ssDelayBtn.addActionListener(e -> {
+            server.ssStub().setDelayOverride(3000L);
+            logArea.append(">>> S-S: naechster Consit wird um 3 s verzögert (Reihenfolge-Inversion erwartet).\n");
+            logArea.setCaretPosition(logArea.getDocument().getLength());
+        });
+        // AI-GENERATED-END
         JButton levelBtn = new JButton("Level up (" + GameEngine.LEVEL_COST + " Gold)");
         levelBtn.setToolTipText("Gibt +1 Platz auf dem Feld (max. Level " + GameEngine.MAX_LEVEL + ")");
         levelBtn.addActionListener(e -> act(() -> service.levelUp(playerId)));
         readyBtn.addActionListener(e -> onReady());
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        buttons.add(delayedBuyBtn);
+        buttons.add(ssDelayBtn);
         buttons.add(rerollBtn);
         buttons.add(levelBtn);
         buttons.add(readyBtn);
@@ -152,26 +163,6 @@ public class SwingJmsMain extends JFrame implements GameListener {
         msgLabel.setText(" ");
         try {
             action.run();
-        } catch (GameRuleException e) {
-            msgLabel.setText(e.getMessage());
-        } catch (RuntimeException e) {
-            msgLabel.setText("Fehler: " + e.getMessage());
-        }
-        refresh();
-    }
-
-    /**
-     * Demo: kauft Slot 1 mit Broker-Verzoegerung. Direkt danach sollte der
-     * Benutzer "Reroll" klicken, damit die zweite Nachricht zuerst ankommt.
-     */
-    private void actDelayedBuy() {
-        if (combatPlayback) return;
-        msgLabel.setText(" ");
-        try {
-            service.buyDelayed(playerId, 1);
-            logArea.append(">>> Delayed Delivery: buy(Slot 1) mit "
-                    + (JmsConfig.DEMO_DELAY_MS / 1000) + " s Verzoegerung gesendet.\n");
-            logArea.append(">>> Jetzt sofort 'Reroll' klicken, damit die Vektoruhr eine Luecke zeigt.\n");
         } catch (GameRuleException e) {
             msgLabel.setText(e.getMessage());
         } catch (RuntimeException e) {
@@ -215,13 +206,21 @@ public class SwingJmsMain extends JFrame implements GameListener {
 
     private void setMyHalf() {
         GameStateDto s = state();
-        boolean myTurn = s.turn() == playerId;
-        String turnMsg = myTurn ? "(du bist dran)" : ("(warte auf " + s.opponent().name() + ")");
+        boolean notStarted = s.round() == 0;
+        boolean myTurn = !notStarted && s.turn() == playerId && !s.gameOver();
+        String turnMsg;
+        if (notStarted) {
+            turnMsg = "(wartet auf den zweiten Spieler)";
+        } else if (s.gameOver()) {
+            turnMsg = "(Spiel vorbei)";
+        } else {
+            turnMsg = myTurn ? "(du bist dran)" : ("(warte auf " + s.opponent().name() + ")");
+        }
         statusLabel.setText(String.format("Runde %d   |   %s: %d HP, %d Gold   |   %s",
                 s.round(), s.self().name(), s.self().hp(), s.self().gold(), turnMsg));
         rerollBtn.setEnabled(myTurn && !s.self().ready());
-        delayedBuyBtn.setEnabled(myTurn && !s.self().ready());
-        readyBtn.setEnabled(!s.self().ready());
+        ssDelayBtn.setEnabled(true);
+        readyBtn.setEnabled(myTurn && !s.self().ready());
         boardPanel.setEnabled(myTurn && !s.self().ready());
         shopPanel.setEnabled(myTurn && !s.self().ready());
     }
@@ -238,13 +237,18 @@ public class SwingJmsMain extends JFrame implements GameListener {
         if (combatPlayback) return;
         GameStateDto s = state();
         PlayerDto me = s.self(), op = s.opponent();
-        boolean myTurn = s.turn() == playerId;
-        String turnMsg = myTurn ? "(du bist dran)" : ("(warte auf " + op.name() + ")");
-        statusLabel.setText(String.format("Runde %d   |   %s: %d HP, %d Gold, Level %d   |   Feld %d/%d, Bench %d/%d   |   Gegner %s: %d HP, %d aufm Feld   |   %s",
+        boolean myTurn = s.round() > 0 && !s.gameOver() && s.turn() == playerId;
+        String turnMsg = s.round() == 0 ? "(wartet auf den zweiten Spieler)"
+                : (myTurn ? "(du bist dran)" : ("(warte auf " + op.name() + ")"));
+        // AI-GENERATED-START: Primär/Sekundär-Anzeige (Praktikum 3) - 2026-12-05 CET
+        String role = s.gameOver() ? "keiner"
+                : (myTurn ? "PRIMÄR (dein Server schreibt)" : "SEKUNDÄR (repliziert)");
+        // AI-GENERATED-END
+        statusLabel.setText(String.format("Runde %d   |   %s: %d HP, %d Gold, Level %d   |   Feld %d/%d, Bench %d/%d   |   Gegner %s: %d HP, %d aufm Feld   |   %s   |   %s",
                 s.round(), me.name(), me.hp(), me.gold(), me.level(),
                 me.board().size(), me.level(), me.bench().size(), GameEngine.BENCH_SIZE,
                 op.name(), op.hp(), op.board().size(),
-                turnMsg));
+                turnMsg, role));
 
         boardPanel.setSetup(playerId, me.board(), me.bench(), op.board());
         shopPanel.removeAll();
@@ -309,10 +313,30 @@ public class SwingJmsMain extends JFrame implements GameListener {
         SwingUtilities.invokeLater(() -> logArea.append("*** SPIEL VORBEI - Gewinner: " + winnerName + " ***\n"));
     }
 
+    // AI-GENERATED-START: Beitritts-/Verlassen-Callbacks (Praktikum 3) - 2026-12-05 CET
+    @Override
+    public void onPlayerJoined(int playerId, String name) {
+        SwingUtilities.invokeLater(() -> {
+            logArea.append("*** " + name + " ist beigetreten (Sitz " + playerId + ") ***\n");
+            logArea.setCaretPosition(logArea.getDocument().getLength());
+            refresh();
+        });
+    }
+
+    @Override
+    public void onPlayerLeft(int playerId) {
+        SwingUtilities.invokeLater(() -> {
+            logArea.append("*** Spieler " + playerId + " hat das Spiel verlassen - Platz frei ***\n");
+            logArea.setCaretPosition(logArea.getDocument().getLength());
+            refresh();
+        });
+    }
+    // AI-GENERATED-END
+
     @Override
     public void onStateRefresh() {
         SwingUtilities.invokeLater(() -> {
-            logArea.append("*** [Server] Zustand nach Verzoegerungskompensation aktualisiert. ***\n");
+            logArea.append("*** [Server] Zustand vom Peer-Server uebernommen (state-sync). ***\n");
             logArea.setCaretPosition(logArea.getDocument().getLength());
             refresh();
         });
@@ -394,29 +418,46 @@ public class SwingJmsMain extends JFrame implements GameListener {
     // ---------- Main ----------
 
     public static void main(String[] args) {
-        // Spieler-ID: erstes Argument (0 oder 1), Standard 0
-        int parsedPlayerId = 0;
+        // Server-Index: erstes Argument (0 oder 1), Standard 0
+        int serverIndex = 0;
         if (args.length > 0) {
             try {
-                parsedPlayerId = Integer.parseInt(args[0]);
+                serverIndex = Integer.parseInt(args[0]);
             } catch (NumberFormatException e) {
-                System.err.println("Ungueltige Spieler-ID: " + args[0] + " - verwende Standard 0");
+                System.err.println("Ungueltiger Server-Index: " + args[0] + " - verwende Standard 0");
             }
         }
-        final int playerId = parsedPlayerId;
+        if (serverIndex != 0 && serverIndex != 1) serverIndex = 0;
+        final int idx = serverIndex;
+        final String serverId = "server-" + idx;
+        final String clientId = "swing-player-" + idx;
 
         SwingUtilities.invokeLater(() -> {
+            LocalServer server = null;
+            JmsClient client = null;
             try {
-                // JMS-Client verbinden
-                // Vektoruhr-Index: Spieler 0 -> Index 1, Spieler 1 -> Index 2
-                int vcIndex = playerId + 1;
-                JmsClient client = new JmsClient("swing-player-" + playerId, vcIndex);
-                client.connect();
-                System.out.println("  [VC-Client] Vektoruhr-Index: " + vcIndex + " (Spieler " + playerId + ")");
+                // 1) Eigenen lokalen Server starten (C-S-Queue + S-S-Replikation)
+                server = new LocalServer(serverId);
+                server.start();
 
-                // GUI erstellen (Stub kapselt die JMS-Kommunikationsschicht)
+                // 2) Client-Verbindung zum lokalen Server aufbauen
+                client = new JmsClient(clientId, serverId);
+                client.connect();
+
+                // 3) Spiel beitreten: der Server vergibt den Sitzplatz
                 JmsGameServiceStub service = new JmsGameServiceStub(client);
-                SwingJmsMain ui = new SwingJmsMain(client, service, playerId);
+                String defaultName = "Spieler " + idx;
+                String input = JOptionPane.showInputDialog(null,
+                        "Wie heisst du? (Default: " + defaultName + ")",
+                        "Beitritt - " + serverId, JOptionPane.QUESTION_MESSAGE);
+                String name = (input == null || input.isBlank()) ? defaultName : input.trim();
+                int seat = service.join(clientId, name);
+                System.out.println("Beigetreten als Spieler " + seat + " auf " + serverId);
+
+                // 4) GUI erstellen (Stub kapselt die JMS-Kommunikationsschicht)
+                final LocalServer fs = server;
+                final JmsClient fc = client;
+                SwingJmsMain ui = new SwingJmsMain(server, client, service, seat);
 
                 // Listener fuer Callbacks registrieren
                 client.registerListener(ui);
@@ -425,22 +466,28 @@ public class SwingJmsMain extends JFrame implements GameListener {
                 ui.refresh();
                 ui.setVisible(true);
 
-                // Bei Fenster-Schliessung: Client trennen
+                // Bei Fenster-Schliessung: Platz freigeben, dann Verbindungen trennen
                 ui.addWindowListener(new java.awt.event.WindowAdapter() {
                     @Override
                     public void windowClosing(java.awt.event.WindowEvent e) {
-                        client.close();
+                        try { service.leave(seat); }
+                        catch (Exception ex) {
+                            System.err.println("leave fehlgeschlagen: " + ex.getMessage());
+                        }
+                        fc.close();
+                        fs.close();
                     }
                 });
 
             } catch (Exception e) {
+                if (client != null) client.close();
+                if (server != null) server.close();
                 JOptionPane.showMessageDialog(null,
-                        "Fehler beim Verbinden mit dem JMS-Broker:\n" + e.getMessage() + "\n\n"
+                        "Fehler beim Starten:\n" + e.getMessage() + "\n\n"
                         + "Stelle sicher, dass ActiveMQ laeuft:\n"
-                        + "apache-activemq-6.4.0\\bin\\activemq.bat start\n"
-                        + "Und dass JmsServer laeuft:\n"
-                        + "java -cp ... JmsServer",
-                        "Verbindungsfehler", JOptionPane.ERROR_MESSAGE);
+                        + "apache-activemq-6.4.0/bin/activemq start\n"
+                        + "(Web-Konsole: http://localhost:8161/admin/)",
+                        "Startfehler", JOptionPane.ERROR_MESSAGE);
                 e.printStackTrace();
             }
         });

@@ -10,6 +10,10 @@ import java.util.List;
  * lokale GameEngine-Instanz. So bleibt die Spiellogik technologieunabhaengig.
  */
 public interface RmiGameService extends Remote {
+    // AI-GENERATED-START: join/leave (Praktikum 3, C-S-Contract) - 2026-12-05 CET
+    int join(String clientId, String name) throws GameRuleException, RemoteException;
+    void leave(int playerId) throws GameRuleException, RemoteException;
+    // AI-GENERATED-END
     PlayerDto buy(int playerId, int slot) throws GameRuleException, RemoteException;
     PlayerDto sell(int playerId, int index) throws GameRuleException, RemoteException;
     PlayerDto sellBench(int playerId, int slot) throws GameRuleException, RemoteException;
@@ -52,6 +56,18 @@ class RmiGameServiceImpl extends UnicastRemoteObject implements RmiGameService {
         super(port);
         this.engine = engine;
     }
+
+    // AI-GENERATED-START: join/leave (Praktikum 3, C-S-Contract) - 2026-12-05 CET
+    @Override
+    public int join(String clientId, String name) throws GameRuleException, RemoteException {
+        return engine.join(clientId, name);
+    }
+
+    @Override
+    public void leave(int playerId) throws GameRuleException, RemoteException {
+        engine.leave(playerId);
+    }
+    // AI-GENERATED-END
 
     @Override
     public PlayerDto buy(int playerId, int slot) throws GameRuleException, RemoteException {
