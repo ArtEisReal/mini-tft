@@ -1,297 +1,125 @@
-<!-- AI-GENERATED-START: Aufgabe 5 - Sequenzdiagramme fuer entfernte Aufrufe (C->S Befehl und S->C Callback) - 2026-11-02 15:20 CET -->
-# Sequenzdiagramme (Aufgabe 5)
+# Sequenzdiagramme – C-S- und S-S-Contract (Praktikum 3)
 
-Ablauf **eines einzelnen entfernten Aufrufs** – einmal in jede Richtung unseres
-bidirektionalen Contracts.
+> Ergänzt `SystemSequenzdiagramm.md` (Start/Join/Leave) und
+> `Prozessdiagramm_Spielzug.md` (ein vollständiger Spielzug).
+> Die alten RMI-/Praktikum-2-Diagramme liegen unverändert in
+> `Archiv_Praktikum2_Sequenzdiagramm.md`.
 
-- **Diagramm 1:** Client → Server, `GameService.buy(...)` (Befehl, Rückgabe DTO)
-- **Diagramm 2:** Server → Client, `GameListener.onRoundStarted(...)` (Push-Event)
+## 1. Client → lokaler Server: `join` (Request/Reply)
 
-Beide zeigen: Stub-Aufruf → Marshalling → Netzwerk → Dispatch auf dem echten
-Objekt → Rückweg (bzw. Exception) → Ergebnis im Aufrufer.
-
----
-
-## 0. Verbindungsaufbau (Voraussetzung für beide Diagramme)
+`join` und `getState` sind die einzigen synchronen C-S-Aufrufe. Alle
+Spielbefehle sind asynchron und werden über Callbacks/erneutes `getState`
+sichtbar.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as "Client (JVM A)"
-    participant REG as "RMI-Registry (JVM B, Port 1099)"
-    participant E as "GameEngine (echtes Objekt, JVM B)"
+    actor P as Spieler
+    participant ST as JmsGameServiceStub<br/>(GameService)
+    participant C as JmsClient
+    participant Q as c2s/server-X
+    participant LS as LocalServer
+    participant SK as JmsGameSkeleton<br/>(GameService)
+    participant E as GameEngine
 
-    C->>REG: Naming.lookup("rmi://10.8.3.3:1099/mini-tft")
-    REG-->>C: Referenz auf den Remote-Stub (dynamic Proxy)
-    Note over C: RmiClient.service = GameService-Stub
-    C->>E: service.addListener(listenerProxy)
-    E-->>C: ok - der Server speichert den Gegner-Stub fuer Callbacks
+    P->>ST: join(clientId, "Alice")
+    ST->>C: join(clientId, "Alice")
+    C->>Q: COMMAND join<br/>JMSReplyTo=TempQueue, CorrelationID=k
+    Q->>LS: handleJoin(msg)
+    LS->>SK: join(clientId, "Alice")
+    SK->>E: join(clientId, "Alice")
+    E->>E: Sitz wählen, joined=true,<br/>onPlayerJoined feuern
+    E-->>SK: seat (0/1)
+    SK-->>LS: seat
+    LS->>C: joinReply(seat) auf TempQueue (CorrelationID=k)
+    LS->>LS: publishConsit("join", events)
+    LS-->>Q: S-S-Update an Peer (separate Queue)
+    C-->>ST: seat
+    ST-->>P: seat
 ```
 
----
+**Konsistenz:** Der Client spricht nur seinen lokalen Server an
+(`c2s/<serverId>`). Damit gilt **Read-your-writes** für alle folgenden
+`getState`-Aufrufe; der Join wird als Consit an den Peer repliziert.
 
-## 1. Client → Server: `buy(int playerId, int slot)`
+## 2. Server → Server: Zustandsupdate mit Verzögerung (S-S-Contract)
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant U as "Nutzer / SwingMain (Client, JVM A)"
-    participant S as "GameService-Stub (dynamic Proxy, JVM A)"
-    participant RA as "RMI-Laufzeit Client (Marshalling)"
-    participant N as "Netzwerk TCP/IP (Port 1100, JRMP)"
-    participant RB as "RMI-Laufzeit Server (Dispatch)"
-    participant E as "GameEngine (echtes Objekt, JVM B)"
+    participant E as GameEngine<br/>(Primär)
+    participant LS as LocalServer<br/>(Primär)
+    participant R as ReplicationManager
+    participant SS as SsStub
+    participant Q as s2s/peer<br/>(AMQ_SCHEDULED_DELAY)
+    participant SK as SsSkeleton<br/>(Sekundär)
+    participant R2 as ReplicationManager
+    participant LS2 as LocalServer<br/>(Sekundär)
+    participant E2 as GameEngine
+    participant C2 as Client des Peers
 
-    U->>S: service.buy(0, 1)
-    S->>RA: Objekt-Methoden-ID + Argumente (0, 1)
-    RA->>N: JRMP-Request, serialisiert via ObjectOutputStream
-    N->>RB: Request am Server-Port 1100
-    RB->>E: Upcall: engine.buy(0, 1)
-    E->>E: Regelpruefung (Gold, Bench-Platz), Zustand aendern
-    alt Erfolg
-        E-->>RB: PlayerDto (Record, Serializable)
-        RB-->>N: JRMP-Reply (DTO serialisiert)
-        N-->>RA: Rueckweg ueber TCP
-        RA-->>S: PlayerDto deserialisiert (ObjectInputStream)
-        S-->>U: return PlayerDto
-        U->>U: GUI / Konsole mit neuem Zustand aktualisieren
-    else Regelverletzung
-        E-->>RB: throw new GameRuleException("Zu wenig Gold: ...")
-        RB-->>N: JRMP-Reply mit Exception-Objekt
-        N-->>RA: Rueckweg ueber TCP
-        RA-->>S: Exception deserialisiert
-        S-->>U: throw GameRuleException (checked, in der Signatur deklariert)
-        U->>U: Fehlermeldung anzeigen
+    E->>LS: Kommando abgeschlossen<br/>(z.B. buy)
+    LS->>R: localClock.increment(eigenerIndex)
+    LS->>LS: ConsitDTO bauen:<br/>vc, seq, op, Vollzustand, Events
+    LS->>SS: update(consit)
+    SS->>Q: SsMessage.update<br/>AMQ_SCHEDULED_DELAY=0..2000 ms
+    Q-->>SK: kann vor/nach einer<br/>früheren Seq eintreffen
+    SK->>R2: apply(consit)
+    alt Seq-Lücke
+        R2-->>R2: HOLD GAP (Hold-back-Queue)
+        Note over R2: Lücke > 4 s → requestState
+    else kausal neuer Stand
+        R2->>E2: applyState(Vollzustand)
+        R2->>R2: localClock := max(local, consit.vc)
+        R2->>C2: deliverEvents(events)
+    else veraltet / Duplikat
+        R2-->>R2: DROP STALE / DUP
     end
 ```
 
-**Zu beachten:**
-- Der Aufruf ist **synchron**: der Client blockiert bis zur Rückkehr (Aufgabe 6
-  misst genau diese Dauer).
-- `GameRuleException` wird **mit übertragen** (Signatur
-  `throws GameRuleException, RemoteException`) → Aufgabe 7.
-- Marshalling hier = `java.io.Serializable` der DTO-Records; das JSON-Format aus
-  `JsonMapper` liegt als String **im** Argument/Rückgabewert
-  (`executeJson`, `getStateJson`).
+**Konsistenz:** State-based Replication (Consit = kompletter Spielstand),
+kausale Reihenfolge über Vektoruhr + Seq, konvergente Konfliktlösung.
+Die Zustellung kann durch die Verzögerung invertiert werden; die
+Hold-back-Queue stellt die kausale Reihenfolge wieder her.
 
----
-
-## 2. Server → Client: `onRoundStarted(int round)` (Push-Callback)
+## 3. S-S-Catch-up: `requestState` → `state-sync`
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant E as "GameEngine (JVM B, Server)"
-    participant LS as "Listener-Stub im Server (Proxy-Referenz auf JVM A)"
-    participant N as "Netzwerk TCP/IP (Port 1098, JRMP)"
-    participant LR as "RMI-Laufzeit Client (JVM A)"
-    participant P as "GameListenerProxy (Remote-Objekt, JVM A)"
-    participant G as "SwingMain (delegierter Listener)"
+    participant R as ReplicationManager<br/>(Lücke erkannt)
+    participant LS as LocalServer
+    participant SS as SsStub
+    participant SK as SsSkeleton<br/>(Peer)
+    participant PLS as LocalServer<br/>(Peer)
 
-    Note over E,LS: Voraussetzung: service.addListener(proxy) - der Server haelst den Stub des Clients
-    E->>LS: onRoundStarted(3)
-    LS->>N: JRMP-Request (int round), synchron
-    N->>LR: Anfrage am Client-Port 1098
-    LR->>P: Dispatch auf dem exportierten Objekt
-    P->>G: delegate.onRoundStarted(3)
-    G->>G: GUI aktualisieren (Rundentext, Shop auffuellen)
-    G-->>LR: Return (void)
-    LR-->>N: JRMP-Reply
-    N-->>LS: Reply
-    LS-->>E: Aufruf beendet
+    R->>LS: oldestGapAgeMs() ≥ 4000 ms
+    LS->>SS: requestState(serverId)
+    SS->>SK: SsMessage.requestState
+    SK->>PLS: requestState(requesterId)
+    PLS->>PLS: ConsitDTO(op="state-sync",<br/>Vollzustand, vc inkrementiert)
+    PLS->>SS: update(consit)
+    SS->>SK: SsMessage.update
+    SK->>R: apply(consit)
+    alt state-sync ist kausal neuer
+        R->>LS: applyState + onStateRefresh
+        Note over LS: Client lädt neu
+    else concurrent (Peer sieht eigene Schreibung noch nicht)
+        R->>LS: onStateSyncStale()
+        LS->>SS: später erneut requestState
+    end
 ```
 
-**Zu beachten:**
-- Der Server **ruft beim Client auf** – nur möglich, weil der Client sein
-  `GameListenerProxy`-Objekt exportiert hat (`UnicastRemoteObject.exportObject`,
-  fester Port 1098) und den Stub bei `addListener` mitgeliefert hat.
-- Erreicht der Server Port 1098 nicht (Firewall/NAT), erzeugt RMI pro Callback
-  eine `ConnectException` mit Timeout → sichtbar als
-  `Listener-Callback fehlgeschlagen: ...` auf dem Server.
+**Konsistenz:** Eventual Consistency als Reparaturmechanismus. Der
+`state-sync` umgeht bewusst die Seq-Lückenregel, wird aber nur angewendet,
+wenn er kausal **nach** dem eigenen Stand liegt; sonst würde er eigene
+Schreibungen zurückdrehen.
 
----
+## 4. Zuordnung der Diagramme zu den Liefergegenständen
 
-## Skizze zum Abzeichnen (reicht laut Aufgabe als „saubere Skizze")
-
-```
- Client (JVM A)                                          Server (JVM B)
-+---------------------+                              +----------------------+
-| SwingMain            |                              | GameEngine           |
-|        |            |                              |   (echtes Objekt)    |
-|        v            |                              |        ^             |
-| GameService-Stub ---+-- Marshalling (DTO/long) ----+--> RMI-Dispatch      |
-|  (dynamic Proxy)    |        Netz / TCP 1100       |        |             |
-|                     |<-- Unmarshalling (Rueckgabe  | Regelpruefung+Logik  |
-|        v            |        oder Exception)       |        v             |
-| GUI aktualisiert    |                              | PlayerDto / Fehler   |
-+---------------------+                              +----------------------+
-
- Rueckrichtung (Push):
- GameEngine -- onRoundStarted / onCombatFrames --> Listener-Stub (Serverseite)
-            -- Netz / TCP 1098 --> GameListenerProxy (Client) --> GUI
-```
-
-## Stubs: konkret in unserem Code
-
-| Remote-Interface | Echte Implementierung | Stub-Werter auf der Gegenseite | Wo entsteht der Stub |
-|---|---|---|---|
-| `GameService` | `GameEngine` (Server) | dynamic Proxy, gehalten von `RmiClient.service` | `Naming.lookup(...)` |
-| `GameListener` | `RmiClient.GameListenerProxy` (Client) | dynamic Proxy, gehalten in `GameEngine.listeners` | `UnicastRemoteObject.exportObject(...)` + `addListener(...)` |
-| – DTOs (`GameStateDto`, `PlayerDto`, `UnitDto`, `CombatFrameDto`, `CombatResultDto`) | – | **kein Stub**, nur `Serializable` | – |
-
-**Hinweis für die mündliche Prüfung:** Skeleton-Klassen gibt es seit Java 5
-nicht mehr – die „Stubs" sind dynamische Proxies (`java.lang.reflect.Proxy`),
-die RMI beim `lookup` bzw. beim Export erzeugt; die Methode wird über die
-Objekt-ID + Methodensignatur identifiziert und per Refection auf dem Server
-ausgeführt (Dispatch), nicht über generierten Code.
-<!-- AI-GENERATED-END -->
-
-## 3. JMS/ActiveMQ: zwei alternative Spielverläufe mit Vektoruhren
-
-Die folgende PlantUML-Skizze hat wie gefordert genau drei Lifelines: zwei Clients
-und den Game-Server. ActiveMQ ist als `queue` innerhalb der Server-Lifeline
-beschriftet, damit die Broker-Verzögerung sichtbar ist, ohne eine vierte
-Lifeline einzuführen. Die Uhr wird immer als `[S, P1, P2]` notiert:
-
-- `S`: Server-Tick
-- `P1`: eigener Tick von Client 1 / Spieler 0
-- `P2`: eigener Tick von Client 2 / Spieler 1
-
-```plantuml
-@startuml
-title Mini-TFT – JMS/ActiveMQ mit Vektoruhren und Verzögerungskompensation
-
-autonumber
-hide footbox
-
-participant "Client 1\nSpieler 0" as C1
-participant "JmsServer\nGameEngine + Journal" as S
-participant "Client 2\nSpieler 1" as C2
-
-note over C1,C2
-  Vektoruhrformat: [S, P1, P2]
-  Nachrichten: JMS TextMessage / JmsMessage
-  Befehls-Queue: mini-tft/commands
-end note
-
-== Verlauf A: normale Zustellung ==
-
-note over C1,C2
-  Ausgangszustand:
-  Server [0,0,0], Client 1 [0,0,0], Client 2 [0,0,0]
-end note
-
-note over C1,C2
-  Beide Clients lösen ihre Befehle nebenläufig aus.
-  ActiveMQ kann sie in dieser Variante in
-  der erwarteten Reihenfolge zustellen.
-end note
-
-C1 -> S: COMMAND buy(slot=1, playerId=0)\nVC vor S: [0,0,0] / C1: [0,1,0]
-note right of S
-  ActiveMQ stellt die Nachricht
-  aus mini-tft/commands zu.
-  Server merge + Tick:
-  [0,0,0] -> [1,1,0]
-  GameEngine.buy(0,1)
-  Journal: Snapshot + buy
-end note
-S --> C1: CALLBACK onStateChanged\nVC: [2,1,0]
-S --> C2: CALLBACK onStateChanged\nVC: [2,1,0]
-note over C1,C2
-  Clients mergen die Server-Uhr:
-  C1 [0,1,0] -> [2,1,0]
-  C2 [0,0,0] -> [2,1,0]
-end note
-
-C2 -> S: COMMAND buy(slot=2, playerId=1)\nVC vor S: [2,1,0] / C2: [2,1,1]
-note right of S
-  Normaler nächster Tick.
-  Server merge + Tick:
-  [2,1,0] -> [3,1,1]
-  GameEngine.buy(1,2)
-  Journal: Snapshot + buy
-end note
-S --> C1: CALLBACK onStateChanged\nVC: [4,1,1]
-S --> C2: CALLBACK onStateChanged\nVC: [4,1,1]
-
-== Verlauf B: erste Nachricht wird verzögert zugestellt ==
-
-note over C1,C2
-  Ausgangszustand:
-  Server [0,0,0], Client 1 [0,0,0], Client 2 [0,0,0]
-end note
-
-C1 -> S: COMMAND buy(slot=1, playerId=0)\nVC [0,1,0]\nAMQ_SCHEDULED_DELAY=3000
-note right of S
-  ActiveMQ Scheduler hält die
-  Nachricht zurück; sie ist noch
-  nicht beim Consumer.
-end note
-
-C2 -> S: COMMAND buy(slot=2, playerId=1)\nVC [0,0,1]
-note right of S
-  Nachricht von Client 2 kommt
-  zuerst an.
-  Server: [0,0,0] -> [1,0,1]
-  GameEngine.buy(1,2)
-  Journal-Eintrag #1
-end note
-S --> C1: CALLBACK onStateChanged\nVC [2,0,1]
-S --> C2: CALLBACK onStateChanged\nVC [2,0,1]
-
-C1 -> S: COMMAND buy(slot=3, playerId=0)\nVC [0,2,0]
-note right of S
-  Tick 1 von Client 1 fehlt noch.
-  VectorClockManager erkennt GAP:
-  pendingTicks(C1) = {1}
-  Server: [2,0,1] -> [3,2,1]
-  GameEngine.buy(0,3)
-  Journal-Eintrag #2
-end note
-S --> C1: CALLBACK onStateChanged\nVC [4,2,1]
-S --> C2: CALLBACK onStateChanged\nVC [4,2,1]
-
-... ActiveMQ liefert die verzögerte Nachricht ...
-
-S -> S: COMMAND buy(slot=1, playerId=0), VC [0,1,0]
-note right of S
-  Tick 1 füllt die bekannte Lücke.
-  Delivery = LATE
-  Server-Uhr: [4,2,1] -> [5,2,1]
-
-  Verzögerungskompensation:
-  1. Restore Snapshot vor Journal #2
-  2. buy(0,1) ausführen
-  3. buy(0,3) aus Journal erneut ausführen
-  4. Journal neu aufbauen
-end note
-
-S --> C1: CALLBACK onStateRefresh\nVC [6,2,1]
-S --> C2: CALLBACK onStateRefresh\nVC [6,2,1]
-note over C1,C2
-  Beide Clients mergen [6,2,1].
-  Der sichtbare Spielzustand entspricht
-  der kausal korrekten Reihenfolge:
-  buy(0,1) vor buy(0,3), obwohl die
-  Nachrichten in umgekehrter Reihenfolge ankamen.
-end note
-
-@enduml
-```
-
-### Hinweise für die Vorstellung
-
-- Für **Verlauf A** werden beide `buy`-Nachrichten ohne
-  `AMQ_SCHEDULED_DELAY` gesendet. Die Nachrichten können nebenläufig ausgelöst
-  werden; der Server serialisiert die Verarbeitung und journalisiert jede
-  Zustandsänderung.
-- Für **Verlauf B** wird zuerst `Client 1.buyDelayed(0, 1, 3000)` gesendet.
-  Danach sendet Client 1 noch einen zweiten `buy`-Befehl. Dadurch trifft Tick 2
-  vor Tick 1 ein und der Server kann die Lücke und anschließend die verspätete
-  Nachricht demonstrieren.
-- In der ActiveMQ-Webkonsole unter `http://localhost:8161/admin/` sind
-  `mini-tft/commands` sowie die Reply-Queues sichtbar. Die JMS-Properties
-  `action`, `clientId`, `playerId`, `vectorClock`,
-  `AMQ_SCHEDULED_DELAY` und `correlationId` eignen sich zum Abgleich mit dem
-  Diagramm.
+| Diagramm | Liefergegenstand | Datei |
+|---|---|---|
+| Systemstart + Join + Leave | 3 | `SystemSequenzdiagramm.md` |
+| Ein Spielzug inkl. Delay/Hold-back/state-sync | 4 | `Prozessdiagramm_Spielzug.md` |
+| C-S- und S-S-Contract im Detail | 1/2 | diese Datei |
+| Klassenstruktur | 2 | `Klassendiagramm.md` |

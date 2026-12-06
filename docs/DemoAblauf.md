@@ -69,7 +69,7 @@ java -Dminitft.brokerUrl=tcp://localhost:61616 -cp "out:$CP" SwingJmsMain 1
 
 1. „Verzögern"-Knopf klicken, dann **zwei** Befehle ausführen (Delay greift
    nur auf den ersten; für die Demo ggf. den Knopf vor Befehl 2 erneut klicken
-   oder 8 s warten – die Tests erzwingen 8 s).
+   oder 12 s warten – der Test `TftGapTest` erzwingt 12 s).
 2. Konsolen zeigen nach ~4 s:
    * `Luecke seit ... ms offen -> vollstaendigen Stand anfordern`
    * `[S-S server-1] SEND ... op=state-sync`

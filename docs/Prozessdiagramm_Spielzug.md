@@ -30,9 +30,10 @@ sequenceDiagram
     end
 
     rect rgb(255, 245, 235)
-    Note over L,C: Phase 2 – Callbacks an den eigenen Client
-    L->>C: onPlayerBought / onStateRefresh<br/>via mini-tft/reply/<clientId>/<sessionId>
-    Note over L: Lesart Konsistenz:<br/>READ-YOUR-WRITES auf dem lokalen Server
+    Note over L,C: Phase 2 – eigener Schreibstand (Request/Reply)
+    C->>L: getState(playerId) nach dem Befehl
+    L-->>C: getStateReply (neuer Stand)
+    Note over L,C: Lesart Konsistenz: READ-YOUR-WRITES –<br/>der Befehl liegt in derselben c2s-Queue<br/>vor dem getState, daher sieht der Client<br/>garantiert seinen eigenen Schreibstand.
     end
 
     rect rgb(235, 255, 235)
@@ -54,7 +55,7 @@ sequenceDiagram
     R2->>R2: Vektoruhr-Vergleich:<br/>AFTER? -> APPLY / EQUAL/BEFORE? -> DROP STALE<br/>CONCURRENT? -> deterministischer Tie-Break / Join-Merge
     R2->>L2: applyState(Vollzustand)
     L2->>L2: engine.applyState() (ohne eigene Callbacks)
-    R2->>L2: deliverEvents([onPlayerBought, ...])
+    R2->>L2: deliverEvents(events)
     L2->>C2: Callback an Client 1 via reply-Queue
     Note over L2,C2: Client 1 sieht den Kauf –<br/>Zustaende beider Replikas IDENTISCH<br/>(inkl. rngState -> naechster Shop identisch)
     end
@@ -87,7 +88,7 @@ flowchart TD
 | Phase | Mechanismus | Konsistenz-Eigenschaft (Kap. 7) |
 |---|---|---|
 | 1 C-S | eigene Queue `c2s/<serverId>`, keine Delay-Simulation | Session-Konsistenz: Befehl geht immer an den lokalen (primären) Server |
-| 2 Callback | eigene Reply-Queue je Client | **Read-your-writes**: der Client sieht sofort den Effekt seines eigenen Kommandos |
+| 2 getState | Request/Reply auf `c2s/<serverId>` (Befehl liegt davor in derselben Queue) | **Read-your-writes**: der Client liest den Effekt seines eigenen Kommandos vom lokalen Server |
 | 3 Consit | Vektoruhr-Inkrement + seq + **Vollzustand** | **Consistency Unit** (S. 411): alles-oder-nichts inkl. RNG; State-basierter Update |
 | 4 Netz | `AMQ_SCHEDULED_DELAY` 0..2000 ms pro Nachricht | Modelliert WAN-Verzögerung → kann **kausale Reihenfolge invertieren** |
 | 5 Reihenfolge | Seq-Lücken-Erkennung + Hold-back-Queue | **Causal delivery**: nie anwenden, bevor der Vorgänger da ist |

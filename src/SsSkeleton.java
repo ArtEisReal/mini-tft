@@ -13,7 +13,7 @@ import jakarta.jms.*;
  * Kampf auf dem C-S-Thread darf den Empfang von Replikations-Nachrichten nicht
  * lahmlegen.
  */
-public final class SsSkeleton {
+public final class SsSkeleton implements ServerServerService {
 
     private final String serverId;
     private final ServerServerService handler;
@@ -51,12 +51,27 @@ public final class SsSkeleton {
         System.out.println("SsSkeleton " + serverId + " liest " + JmsConfig.s2sQueue(serverId));
     }
 
+    /**
+     * Skeleton-Seite des Contracts: leitet einen deserialisierten Consit an
+     * den Anwendungs-Handler weiter (LocalServer). Dadurch implementieren
+     * Stub und Skeleton dasselbe Interface wie die Anwendung.
+     */
+    @Override
+    public void update(ConsitDTO consit) {
+        handler.update(consit);
+    }
+
+    @Override
+    public void requestState(String requesterServerId) {
+        handler.requestState(requesterServerId);
+    }
+
     private void dispatch(SsMessage msg) {
         switch (msg.kind()) {
             case SsMessage.KIND_UPDATE -> {
-                if (msg.consit() != null) handler.update(msg.consit());
+                if (msg.consit() != null) update(msg.consit());
             }
-            case SsMessage.KIND_REQUEST_STATE -> handler.requestState(msg.fromServerId());
+            case SsMessage.KIND_REQUEST_STATE -> requestState(msg.fromServerId());
             default -> System.err.println("Unbekannte S-S-Nachricht: " + msg.kind());
         }
     }

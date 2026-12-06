@@ -70,7 +70,7 @@ sequenceDiagram
     S0->>S1: Consit op="start" vc=[2,1]<br/>(state: round=1, turn=1, RNG-Stand)
     S1->>S1: APPLY -> round=1, RNG-Stand identisch
     S1->>C1: onRoundStarted(1), onTurnChanged(1)
-    Note over S0,S1: server-1 ist jetzt SEKUNDÄR,<br/>server-0 ist PRIMÄR (Sitz 0 = am Zug...<br/>hier: Turn 1 -> Spieler 1, Primärrolle folgt dem Zug)
+    Note over S0,S1: Den Start-Consit schreibt server-0 (PRIMÄR).<br/>Danach folgt die Primärrolle dem Zug:<br/>Turn 1 -> Spieler 1 -> server-1 ist PRIMÄR.
     end
 ```
 

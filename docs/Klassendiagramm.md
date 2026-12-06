@@ -129,9 +129,10 @@ classDiagram
     }
 
     ServerServerService <|.. SsStub : sendende Seite
-    ServerServerService <|.. LocalServer : empfangende Seite
+    ServerServerService <|.. SsSkeleton : empfangende Seite
+    ServerServerService <|.. LocalServer : Anwendungs-Handler
     SsStub --> SsMessage : mini-tft/s2s/peerId
-    SsSkeleton --> ServerServerService : ruft Handler auf
+    SsSkeleton --> LocalServer : delegiert update/requestState
     LocalServer *-- SsStub
     LocalServer *-- SsSkeleton
     ReplicationManager_ConsitApplier <|.. LocalServer
